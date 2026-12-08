@@ -1,0 +1,19 @@
+{
+  "name": "carlos-flow-workbuddy",
+  "description": "Carlos 工作流 WorkBuddy 专用插件市场",
+  "owner": {
+    "name": "skyer-now"
+  },
+  "metadata": {
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "carlos-flow",
+      "description": "Carlos 工作流 — WorkBuddy 专用轻量门禁插件。提供机械门禁、留痕开卡、写前受控范围守卫与危险命令确认。",
+      "source": "./plugins/carlos-flow",
+      "version": "3.7.25-wb.1",
+      "category": "workflow"
+    }
+  ]
+}

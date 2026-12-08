@@ -1,0 +1,10 @@
+{
+  "name": "carlos-flow-workbuddy-installer",
+  "version": "3.7.25-wb.1",
+  "type": "module",
+  "description": "Carlos Flow · WorkBuddy 专用轻量门禁一键安装程序",
+  "main": "install.js",
+  "scripts": {
+    "start": "node install.js"
+  }
+}
