@@ -2,6 +2,24 @@
 
 本专版面向 WorkBuddy 桌面端，版本号带 `-wb.N` 通道后缀，与公网通用版独立维护。
 
+## [3.7.25-wb.1 验收修订] - 2026-12-09
+
+本版为 WorkBuddy 桌面端**宿主真机验收**后的修订，重点修掉「确认语义被静默放行」与「钩子缺超时」两处，并把验收方法写进文档。
+
+### 修复
+- **敏感操作不再被静默放行**：WorkBuddy 宿主钩子只有 `allow` / `deny` 两条真分支（`"deny"===i?S=!1:"allow"===i&&(S=!0)`），此前返回 `permissionDecision:"ask"` 会让决策停留在 `allowed=true`，等于**放行**。现在收敛为：已开启免检通道 → `allow`（理由留痕），否则 → `deny` + `codebuddy.ai/approval` 原生确认元数据（`carlos-confirm / carlosGate / carlos_confirm`）。
+- **钩子声明超时**：`UserPromptSubmit` / `PreToolUse` 各 20 秒、`Stop` 30 秒；预检新增 `hook-timeouts` 硬规则（缺失或越界判不可发布）。宿主默认 60 秒，卡死钩子会拖住整轮工具调用。
+- **文档纠偏**：README 删掉「自动拉起原生 ask 确认框」的错误描述；新增 V1–V10 宿主验收清单与三个踩过的坑。
+
+### 验收事实（Windows + WorkBuddy 5.12.3）
+- 宿主日志：`Loaded plugin components for carlos-flow@workbuddy-plugins-local: 1 skill(s), 3 hook(s), 1 MCP server(s)`；`doConnect OK: server=plugin:carlos-flow:carlos-flow elapsed≈250ms`。
+- 钩子经宿主 Git bash 链路实测：`UserPromptSubmit` 注入上下文（exit 0）；受控仓库无卡写入 `deny`（exit 2）；非受控临时文档 `allow`；敏感配置与坏载荷 `deny`（exit 2）。
+- 同一事件此前匹配到 **2 条** carlos 钩子（`settings.json` 里残留手写钩子），清理后只剩 **1 条**。
+- 适配层单测 42 项全绿；预检 20 项硬规则全绿。
+
+### 升级提示
+- 本修订与 wb.1 同版本号；已安装用户需重装或等待下一版本号发布后由市场提示更新。
+
 ## [3.7.25-wb.1] - 2026-12-09
 
 ### 核心安全硬化（B1–B6）
@@ -14,7 +32,7 @@
 
 ### WorkBuddy 适配层硬化（D1–D5）
 - **D1** fail-closed：坏 JSON、空 stdin、非对象、顶层异常一律 `deny` + `exit 2`，不再静默放行。
-- **D2** 写前范围扩展到 Shell 重定向：`>`、`>>`、`2>`、`tee`、`Out-File/Set-Content/Add-Content/New-Item` 等写目标与写工具共用 scope + 新文件校验；敏感配置路径（`.workbuddy`/`.codebuddy`/`.claude`/`.git`/`.env`/`.npmrc`/`*.pem` 等）无条件 `ask`。
+- **D2** 写前范围扩展到 Shell 重定向：`>`、`>>`、`2>`、`tee`、`Out-File/Set-Content/Add-Content/New-Item` 等写目标与写工具共用 scope + 新文件校验；敏感配置路径（`.workbuddy`/`.codebuddy`/`.claude`/`.git`/`.env`/`.npmrc`/`*.pem` 等）默认阻断（见上方验收修订）。
 - **D3** `UserPromptSubmit` 注入宿主权威 `session_id` 与开卡引导；`PreToolUse` matcher 覆盖 `mcp__*__carlos_*` 工具前缀。
 - **D4** `Stop` 收尾校验：需验证通过且验证时间不早于范围内文件最后修改时间；`stop_hook_active` 直接放行防死循环；免检改严格布尔，避免脱敏字符串误开免检。
 - **D5** 打包与发布预检：`build-workbuddy` 统一三处版本；`presubmit-workbuddy` 19 项硬规则（裸入口、占位符、绝对路径、私有依赖、版本一致、事件/matcher 覆盖、非法文件、Cindy 私有 API 等）；新增适配层专项单测 39 条。

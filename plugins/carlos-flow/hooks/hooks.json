@@ -6,7 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CODEBUDDY_PLUGIN_ROOT}/adapters/workbuddy/hook.mjs\""
+            "command": "node \"${CODEBUDDY_PLUGIN_ROOT}/adapters/workbuddy/hook.mjs\"",
+            "timeout": 20
           }
         ]
       }
@@ -18,7 +19,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CODEBUDDY_PLUGIN_ROOT}/adapters/workbuddy/hook.mjs\""
+            "command": "node \"${CODEBUDDY_PLUGIN_ROOT}/adapters/workbuddy/hook.mjs\"",
+            "timeout": 20
           }
         ]
       }
@@ -29,7 +31,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CODEBUDDY_PLUGIN_ROOT}/adapters/workbuddy/hook.mjs\""
+            "command": "node \"${CODEBUDDY_PLUGIN_ROOT}/adapters/workbuddy/hook.mjs\"",
+            "timeout": 30
           }
         ]
       }

@@ -11,7 +11,7 @@
 1. **4 个核心门面工具**：`carlos_task`（留痕开卡）、`carlos_verify`（真实验证）、`carlos_review`（双轴复核）、`carlos_manage`（状态/撤销/还原）；
 2. **写前受控保护**：在 Git 受控项目中，未开卡或越界写入在**写前**坚决阻断（deny），不是写后回滚；
 3. **Shell 重定向范围校验**：`>`、`>>`、`tee`、`Out-File/Set-Content` 等写目标与写工具走同一套范围校验，越界即拦；
-4. **原生弹窗确认**：破坏性 Shell 命令与敏感配置写入（`.workbuddy`/`.git`/`.env` 等）自动拉起 WorkBuddy 原生 `ask` 确认框；
+4. **敏感操作默认阻断**：破坏性 Shell 命令与敏感配置写入（`.workbuddy`/`.git`/`.env` 等）默认 `deny` 并附 `codebuddy.ai/approval` 元数据——宿主钩子只有 allow/deny 两条分支，返回 `ask` 会被当成放行，所以确认入口是 `$门禁` 开卡或显式免检通道；
 5. **收尾新鲜度验证**：模型结束回合时检查改动是否已通过验证，防死循环阻断；
 6. **彻底 Fail-Closed**：异常、坏输入、顶层报错一律拦截（deny + exit 2），不依赖开发机私有接口，无网络外泄。
 

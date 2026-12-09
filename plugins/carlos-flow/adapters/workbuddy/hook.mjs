@@ -16,8 +16,48 @@ import { extractHostContext } from './host.mjs'
 import { injectTrustedSession, buildUserPromptContext } from './session.mjs'
 import { evaluatePreflight } from './preflight.mjs'
 import { evaluateStop } from './stop.mjs'
+import { loadState, isBypassed } from '../../src/state.js'
 
 const DENY_TEXT = '[Carlos 阻断] 钩子输入无法解析或内部异常，fail-closed 拒绝本次操作。'
+
+// WorkBuddy 宿主的钩子决策只有 allow / deny 两条真分支：
+// 宿主源码里是 `let S=c.allowed; "deny"===i?S=!1:"allow"===i&&(S=!0)`——没有 ask 分支，
+// 返回 permissionDecision:"ask" 会让 S 停留在 c.allowed(=true)，等于**静默放行**。
+// 所以「需要本人确认」的判定（敏感配置写入、高风险命令）必须收敛成宿主真能执行的形状：
+//   · 用户已显式开启免检通道（state.bypass）→ allow，并在理由里写清是免检放行；
+//   · 否则 → deny + 宿主原生确认元数据（codebuddy.ai/approval），确认入口交回 $门禁 开卡。
+const APPROVAL_KEY = 'codebuddy.ai/approval'
+const APPROVAL_META = { policyId: 'carlos-confirm', category: 'carlosGate', kind: 'carlos_confirm' }
+
+/**
+ * 把 preflight 的 ask 语义翻译成宿主可执行的决策。
+ * @returns {{permissionDecision:string, permissionDecisionReason:string, approval?:object}}
+ */
+export function resolveHostPermission(ctx, reason) {
+  let bypassed = false
+  try {
+    bypassed = isBypassed(loadState(ctx && ctx.sessionId))
+  } catch {
+    // 状态读不出来就按未免检处理：宁可多阻断，不可静默放行
+    bypassed = false
+  }
+  if (bypassed) {
+    return {
+      permissionDecision: 'allow',
+      permissionDecisionReason: `[Carlos 免检] 用户已显式开启免检通道，放行本轮需确认操作。原始判定：${stripTag(reason)}`,
+    }
+  }
+  return {
+    permissionDecision: 'deny',
+    permissionDecisionReason: `[Carlos 需确认] ${stripTag(reason)} 本机宿主不支持钩子「询问」决策（ask 会被当成放行），已按 fail-closed 阻断。确认方式：先 $门禁 开卡并把该路径纳入卡内范围，或显式开启免检通道后重试。`,
+    approval: { ...APPROVAL_META },
+  }
+}
+
+/** 去掉上游理由开头的 [Carlos …] 标签，避免出现两层前缀。 */
+function stripTag(text) {
+  return String(text || '').replace(/^\s*\[Carlos[^\]]*\]\s*/, '')
+}
 
 /** PreToolUse 形状的 deny 响应（也是“无法判定事件”时的默认形状）。 */
 function denyResult(reason, exitCode = 2) {
@@ -59,13 +99,24 @@ export async function handlePayload(raw) {
     if (event === 'PreToolUse' || event === 'pre_tool') {
       const injection = injectTrustedSession(ctx.toolName, ctx.toolInput, ctx.sessionId)
       const result = await evaluatePreflight(ctx)
-      const decision = result?.permissionDecision || (result?.allowed ? 'allow' : 'deny')
+      let decision = result?.permissionDecision || (result?.allowed ? 'allow' : 'deny')
+      let reason = result?.reason || ''
+      let approval
+
+      if (decision !== 'allow' && decision !== 'deny') {
+        // ask 及其它非两态值：交给宿主可执行的收敛逻辑
+        const mapped = resolveHostPermission(ctx, reason)
+        decision = mapped.permissionDecision
+        reason = mapped.permissionDecisionReason
+        approval = mapped.approval
+      }
 
       const hookOutput = {
         hookEventName: 'PreToolUse',
         permissionDecision: decision,
-        permissionDecisionReason: result?.reason || '',
+        permissionDecisionReason: reason,
       }
+      if (approval) hookOutput[APPROVAL_KEY] = approval
       if (injection.rewritten) hookOutput.updatedInput = injection.input
 
       return {
