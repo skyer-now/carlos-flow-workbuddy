@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // adapters/workbuddy/hook.mjs — WorkBuddy 宿主事件统一接入入口 (stdio CLI)
 //
-// 职责（v3.7.25-wb.1 加固）：
+// 职责（v3.7.25-wb.2 加固）：
 // 1. 读取 stdin JSON，提取规范上下文（UserPromptSubmit / PreToolUse / Stop …）
 // 2. 路由到 preflight、会话注入、stop 检查
 // 3. 构造符合 WorkBuddy Hook 协议的 stdout JSON 与退出码
@@ -37,8 +37,13 @@ export function resolveHostPermission(ctx, reason) {
   let bypassed = false
   try {
     bypassed = isBypassed(loadState(ctx && ctx.sessionId))
-  } catch {
-    // 状态读不出来就按未免检处理：宁可多阻断，不可静默放行
+  } catch (e) {
+    // 状态读不出来就按未免检处理：宁可多阻断，不可静默放行。
+    // 但必须留下痕迹，否则免检用户会“永久被阻且查不到原因”。
+    // sessionId 来自宿主载荷，写日志前必须抹掉换行，防止伪造日志行。
+    const sid = String((ctx && ctx.sessionId) || '-').replace(/[\r\n\u2028\u2029]/g, '_').slice(0, 120)
+    const msg = e instanceof Error ? e.message : String(e)
+    process.stderr.write(`CARLOS_WB_HOOK state_read_failed session=${sid} err=${String(msg).replace(/[\r\n\u2028\u2029]/g, ' ')}\n`)
     bypassed = false
   }
   if (bypassed) {

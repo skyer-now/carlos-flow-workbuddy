@@ -2,6 +2,18 @@
 
 本专版面向 WorkBuddy 桌面端，版本号带 `-wb.N` 通道后缀，与公网通用版独立维护。
 
+## [3.7.25-wb.3] - 2026-12-09
+
+### 审计整改（预检只收紧不放宽）
+- **钩子入口不可替换**：新增 `hook-commands-declared`，每个事件注册的钩子必须真的指向 `hook.mjs`；改成 `echo ok` 或删掉 command 直接判红，堵住 Stop / UserPromptSubmit 被静默改废。
+- **结构校验**：新增 `hooks-structure`，事件与 `entry.hooks` 不是数组时判红，不再被 `continue` 跳过。
+- **超时判据并集**：`type===command` 或带非空 `command` 都按命令钩子校验 timeout，删 type 与删 command 都绕不过；阈值导出为 `HOOK_TIMEOUT_MIN/MAX`，测试另用字面量独立守住上限。
+- **状态读失败留诊断**：`hook.mjs` 在状态不可读时写 `CARLOS_WB_HOOK state_read_failed`（换行已消毒，防伪造日志行），stdout 协议不变，仍 fail-closed。
+- 预检 20→22 项；适配层单测 43 项全绿；falsify 负对照对代码改动有效（改动前 exit 1 / 改动后 exit 0 / restore.ok）。
+
+### 升级
+- 已装 wb.2 的用户会在插件市场收到更新提示；升级后需重启 WorkBuddy 或 `/reload-plugins`。
+
 ## [3.7.25-wb.2] - 2026-12-09
 
 本版为 WorkBuddy 桌面端**宿主真机验收**后的修订，重点修掉「确认语义被静默放行」与「钩子缺超时」两处，并把验收方法写进文档。
