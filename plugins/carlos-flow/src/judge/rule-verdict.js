@@ -28,7 +28,8 @@ export function hostConfigPath(p, { repoRoot, home } = {}) {
   const rRoot = resolveRepoRoot(repoRoot || process.cwd())
   const hRoot = home || os.homedir()
 
-  const real = realTargetPath(p)
+  const absCandidate = path.isAbsolute(p) ? p : path.resolve(rRoot || process.cwd(), p)
+  const real = realTargetPath(absCandidate)
   if (real.error) return true // 无法确认真实祖先，fail-closed 判为敏感
   const target = normalizePath(real.path || p)
   if (!target) return false
