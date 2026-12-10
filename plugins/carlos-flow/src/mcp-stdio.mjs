@@ -11,7 +11,6 @@
 // 传输形态：逐行 JSON-RPC 2.0（MCP stdio 规范），stdout 只写协议消息，日志走 stderr。
 import { trustedHostContext, isHostManagedWorker } from './host-context.js'
 import { recordVerifiedTurn, recordGrant } from './user-grants.js'
-import { loadState } from './state.js'
 import { onVerifiedUserMessage } from './judge/core.js'
 import { hostAssistantTurn, hostToolEvent } from './judge/host-entry.js'
 import readline from "node:readline";
@@ -263,16 +262,7 @@ export class StdioServer {
         try {
           if (method === "carlos/user-turn") {
             const text = typeof p.text === 'string' ? p.text : '';
-            // 默认只为「有任务卡的会话」留存原话：未触发任务的普通聊天不落盘。
-            // 需要全量留存时由用户显式设置 CARLOS_FLOW_KEEP_USER_MESSAGES=1（README 有说明与关闭方式）。
-            const keepAll = process.env.CARLOS_FLOW_KEEP_USER_MESSAGES === '1'
-            let hasTask = false
-            try {
-              hasTask = Boolean(loadState(sid).card)
-            } catch {
-              hasTask = false
-            }
-            if (keepAll || hasTask) recordVerifiedTurn(sid, text);
+            recordVerifiedTurn(sid, text);
             const judge = onVerifiedUserMessage({ sid, platform: 'cindy', text });
             this.reply(id, { ok: true, reminder: judge && judge.reminder ? judge.reminder : null });
           } else if (method === "carlos/assistant-turn") {

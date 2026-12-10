@@ -97,14 +97,9 @@ const TOOLS = [
       void a.steps
       void a.stop_on_error
 
-      // 确认元数据沿流水线透传；等待用户确认时始终停止，不执行后续操作。
-      function confirmationOf(res) {
-        return res?.structuredContent?.code === 'USER_CONFIRM_REQUIRED' ? res.structuredContent : undefined
-      }
-
       function parseToolResult(res) {
         if (!res) return { ok: false, message: '未收到工具响应' }
-        if (res.isError === true || confirmationOf(res)) {
+        if (res.isError === true) {
           const rawText = (res.content && res.content[0] && res.content[0].text) || '工具执行出错'
           return { ok: false, message: rawText, isError: true }
         }
@@ -151,7 +146,6 @@ const TOOLS = [
         const stopOnError = a.stop_on_error !== false
         const executionResults = []
         let hasFailure = false
-        let confirmation
         const sid = sessionId || (rawSteps[0] && rawSteps[0].sessionId) || 'unknown'
 
         for (let i = 0; i < rawSteps.length; i++) {
@@ -192,10 +186,9 @@ const TOOLS = [
             ok: parsed.ok === true,
           })
 
-          confirmation = confirmationOf(stepRes)
           if (parsed.ok !== true) {
             hasFailure = true
-            if (confirmation || stopOnError) break
+            if (stopOnError) break
           }
         }
 
@@ -220,7 +213,6 @@ const TOOLS = [
             }),
           }],
           isError: hasFailure,
-          ...(confirmation ? { structuredContent: confirmation } : {}),
         }
       }
 
@@ -255,7 +247,6 @@ const TOOLS = [
               }, null, 2),
             }],
             isError: true,
-            ...(confirmationOf(submitRes) ? { structuredContent: confirmationOf(submitRes) } : {}),
           }
         }
 
@@ -277,7 +268,6 @@ const TOOLS = [
               }, null, 2),
             }],
             isError: true,
-            ...(confirmationOf(claimRes) ? { structuredContent: confirmationOf(claimRes) } : {}),
           }
         }
 
@@ -306,7 +296,6 @@ const TOOLS = [
               }, null, 2),
             }],
             isError: true,
-            ...(confirmationOf(dispatchRes) ? { structuredContent: confirmationOf(dispatchRes) } : {}),
           }
         }
 

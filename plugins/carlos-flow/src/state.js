@@ -1,4 +1,4 @@
-import { redactCredentials, isSensitiveKey } from './redact.js'
+import {redactCredentials, isSensitiveKey } from './redact.js'
 // state.js — Carlos 工作流：持久化 / 审计 / quote 数据源（Node ESM，零外部依赖）
 import fs from 'node:fs'
 import path from 'node:path'
@@ -1535,12 +1535,19 @@ function auditPayload(rec) {
 //   → 记为敏感 value，脱敏：长度 ≤ 8 → `[脱敏]`，否则头尾各保留 4 个字符中间 ***
 //
 // 任何异常都不可抛（`audit` 必须永不抛错），脱敏失败则原地返回原值。
-// 敏感键判定：规则本体只有一份（src/redact.js 的 isSensitiveKey）。
-// 曾经在这里另写一遍「子串包含 pass/key/token」的正则，结果：
-//   · `verify_passed` 被当成敏感键 → 布尔 true 被写成字符串 "[脱敏]"（truthy 误伤）；
-//   · `bypassToken` 因 `^bypass` 豁免而漏脱敏。
-// 现在统一走精确/后缀匹配：`verify_passed`、`bypass`、`passed` 保持原值，`bypassToken` 照旧遮蔽。
-const isLeafSensitiveKey = isSensitiveKey
+function isLeafSensitiveKey(k) {
+  try {
+    if (typeof k !== 'string') return false
+    if (k === 'bypass' || k === 'bypass_ts') return false
+    // 敏感键判定必须「只遮真敏感」，不能把 passed_at / bypassed 这类普通字段一起遮掉：
+    // 那样既破坏状态可读性，也会让测试与用户误以为字段丢了。
+    //  · 整词敏感名：pass / passwd / password / passphrase / pwd / secret / token / auth …
+    //  · 含敏感词的复合名：apiToken / auth_token / clientSecret / accessKeyId …
+    return isSensitiveKey(k)
+  } catch {
+    return false
+  }
+}
 
 function sanitizeValue(v) {
   try {
@@ -1551,13 +1558,12 @@ function sanitizeValue(v) {
     if (v && typeof v === 'object') {
       const out = {}
       for (const k of Object.keys(v)) {
-        if (isLeafSensitiveKey(k)) {
-          // 敏感键：标量整值屏蔽；**容器保留结构**、逐字段递归脱敏。
-          // 把整个对象压成字符串 "[脱敏]" 会静默改变结构（config.auth 这类容器键会被读成字符串）。
-          const val = v[k]
-          out[k] = val && typeof val === 'object' ? sanitizeValue(val) : '[脱敏]'
+        const val = v[k]
+        const isContainer = val && typeof val === 'object'
+        if (!isContainer && isLeafSensitiveKey(k)) {
+          out[k] = '[脱敏]'
         } else {
-          out[k] = sanitizeValue(v[k])
+          out[k] = sanitizeValue(val)
         }
       }
       return out
@@ -2365,6 +2371,8 @@ export function readAuditDetailed(opts = {}) {
 //   3. OpenCode SQLite            —— 宿主是 OpenCode 时直接读它的会话库
 // 任何异常 → 返回 null，绝不抛错。
 export async function getUserMessages(sid, limit = 20, cwd) {
+  // 读之前先把历史存量迁移一次：否则旧版本写下的明文摘要会一直留在盘上。
+  ensureUserMessageMigration()
   const out = []
 
   // 1. 环境变量注入
@@ -2384,16 +2392,17 @@ export async function getUserMessages(sid, limit = 20, cwd) {
     const file = path.join(sessionDir, 'user_msgs.jsonl')
     if (fs.existsSync(file)) {
       const raw = fs.readFileSync(file, 'utf8')
+      const nowIso = new Date().toISOString()
       for (const line of raw.split('\n')) {
         const t = line.trim()
         if (!t) continue
         try {
           const rec = JSON.parse(t)
-          // 锚点优先用未截断的脱敏全文（anchor）；旧记录只有 text，继续兼容。
-          const msg = rec && typeof rec.anchor === 'string' && rec.anchor !== ''
-            ? rec.anchor
-            : (rec && typeof rec.text === 'string' ? rec.text : '')
-          if (msg !== '') out.push(msg)
+          const source = rec && (typeof rec.anchor === 'string' && rec.anchor ? rec.anchor : rec.text)
+          if (typeof source === 'string' && source !== '') {
+            // 实时脱敏兜底：即使未完成批量迁移，读出时也绝不露明文
+            out.push(redactCredentials(source))
+          }
         } catch {}
       }
     }
@@ -2462,29 +2471,124 @@ export async function getOpenCodeUserMessages(sid, limit = 20) {
 }
 
 // 写入用户消息到会话目录（供 quote 锚点校验使用）
+//
+// 留存口径（与 README「留存与清理」一致，改动必须同步）：
+//   · 每会话最多保留最近 5 条；每条只存「已脱敏 + 截断到 200 字符」的摘要；
+//   · 另存 h = sha256(脱敏后全文)，用来在不保存原文的前提下比对锚点；
+//   · 历史存量在首次写入/读取时整体迁移一次：逐行重新脱敏与截断，
+//     无法解析的行只保留「已隔离」标记与哈希，不保留原始正文；
+//   · 迁移按行隔离：一条坏记录不会阻断同会话其它记录，也不会阻断其它会话。
 const USER_MSG_KEEP = 5 // 与 user-grants 的留存承诺保持一致
 const MAX_MSG_SUMMARY = 200
+const MSG_MIGRATION_MARK = '.user_msgs.migrated.v1'
+let msgMigrationDone = false
+
+function hashText(text) {
+  return createHash('sha256').update(String(text), 'utf8').digest('hex')
+}
+
+/** 把一条原始记录规范成可落盘形态；返回 null 表示这条不可恢复（应隔离）。 */
+function normalizeUserMsgRecord(rec, nowIso) {
+  if (!rec || typeof rec !== 'object' || (typeof rec.anchor !== 'string' && typeof rec.text !== 'string' && typeof rec.summary !== 'string')) return null
+  // 摘要给展示（≤200），锚点给 quote 校验（保留全文，仍已脱敏）——两份文本必须分离，
+  // 否则 200 字之后的授权锚点永远定位不到（2026-12-10 回归修复）。
+  const source = typeof rec.anchor === 'string' && rec.anchor ? rec.anchor : rec.text
+  const redacted = redactCredentials(source)
+  const summary = redacted.length > MAX_MSG_SUMMARY ? redacted.slice(0, MAX_MSG_SUMMARY) : redacted
+  return {
+    ts: typeof rec.ts === 'string' && rec.ts ? rec.ts : nowIso,
+    summary,
+    anchor: redacted,
+    h: typeof rec.h === 'string' && /^[0-9a-f]{64}$/.test(rec.h) ? rec.h : hashText(redacted),
+  }
+}
+
+/** 单行规范化：返回 { line } 或 { quarantined }。坏行绝不原样保留。 */
+function normalizeUserMsgLine(rawLine, nowIso) {
+  const trimmed = String(rawLine || '').trim()
+  if (!trimmed) return null
+  let parsed
+  try { parsed = JSON.parse(trimmed) } catch { parsed = undefined }
+  const normalized = normalizeUserMsgRecord(parsed, nowIso)
+  if (normalized) return { line: JSON.stringify(normalized), quarantined: false }
+  // 解析失败或结构不认识：只保留隔离标记与哈希，不保留原始正文（可能含明文凭据）。
+  return {
+    line: JSON.stringify({ ts: nowIso, quarantined: true, reason: 'unparsable', h: hashText(trimmed) }),
+    quarantined: true,
+  }
+}
+
+/**
+ * 迁移所有会话的历史消息文件（幂等，按目录标记）。
+ * 单条坏记录只隔离该条；单个文件失败不影响其它文件；任何异常都不抛出。
+ */
+export function migrateUserMessages(baseDir = RUNS_DIR) {
+  const stats = { scanned: 0, migrated: 0, quarantined: 0, failed: 0 }
+  let entries = []
+  try { entries = fs.readdirSync(baseDir, { withFileTypes: true }) } catch { return stats }
+  const nowIso = new Date().toISOString()
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const dir = path.join(baseDir, entry.name)
+    const mark = path.join(dir, MSG_MIGRATION_MARK)
+    if (fs.existsSync(mark)) continue
+    const file = path.join(dir, 'user_msgs.jsonl')
+    stats.scanned++
+    try {
+      if (!fs.existsSync(file)) {
+        fs.writeFileSync(mark, nowIso + String.fromCharCode(10), 'utf8')
+        continue
+      }
+      const raw = fs.readFileSync(file, 'utf8')
+      const out = []
+      for (const line of raw.split(String.fromCharCode(10))) {
+        const normalized = normalizeUserMsgLine(line, nowIso)
+        if (!normalized) continue
+        if (normalized.quarantined) stats.quarantined++
+        out.push(normalized.line)
+      }
+      const kept = out.slice(-USER_MSG_KEEP)
+      const tmp = file + '.' + process.pid + '.tmp'
+      fs.writeFileSync(tmp, kept.join(String.fromCharCode(10)) + String.fromCharCode(10), 'utf8')
+      fs.renameSync(tmp, file)
+      fs.writeFileSync(mark, nowIso + String.fromCharCode(10), 'utf8')
+      stats.migrated++
+    } catch {
+      stats.failed++ // 该会话留给下次重试，不影响其它会话
+    }
+  }
+  return stats
+}
+
+/** 进程内只跑一次历史迁移（若有失败不标记 done，允许下次重试）。 */
+function ensureUserMessageMigration() {
+  if (msgMigrationDone) return
+  try {
+    const stats = migrateUserMessages()
+    if (stats.failed === 0) {
+      msgMigrationDone = true
+    }
+  } catch { /* 迁移失败不阻断主流程 */ }
+}
 
 export function writeUserMessage(sid, text, cwd) {
   try {
+    ensureUserMessageMigration()
     const dir = resolveSessionDir(sid, cwd)
     fs.mkdirSync(dir, { recursive: true })
     const file = path.join(dir, "user_msgs.jsonl")
+    const nowIso = new Date().toISOString()
     const lines = []
     try {
       for (const line of fs.readFileSync(file, "utf8").split(String.fromCharCode(10))) {
-        if (line.trim()) lines.push(line.trim())
+        const normalized = normalizeUserMsgLine(line, nowIso)
+        if (normalized) lines.push(normalized.line)
       }
     } catch {}
-    // 最小必要留存：前置凭据过滤脱敏；**展示摘要**与**授权锚点**分开存：
-    //   · summary（≤200）：给人看的短摘要，控制落盘体积；
-    //   · anchor（≤4000）：quote 锚点校验用的脱敏全文。
-    // 以前只存 200 字截断的 text，用户原话里的 quote 若出现在 200 字之后，锚点校验永远找不到，
-    // 合法需求会被当成“替用户编需求”拒掉。
     const raw = typeof text === "string" ? text.slice(0, 4000) : String(text == null ? "" : text).slice(0, 4000)
     const redacted = redactCredentials(raw)
     const bounded = redacted.length > MAX_MSG_SUMMARY ? redacted.slice(0, MAX_MSG_SUMMARY) : redacted
-    lines.push(JSON.stringify({ ts: new Date().toISOString(), text: bounded, summary: bounded, anchor: redacted }))
+    lines.push(JSON.stringify({ ts: nowIso, summary: bounded, anchor: redacted, h: hashText(redacted) }))
     // 原子裁剪：写临时文件再 rename，避免并发读到半截；历史超额记录随之清理。
     const kept = lines.slice(-USER_MSG_KEEP)
     const tmp = file + "." + process.pid + ".tmp"

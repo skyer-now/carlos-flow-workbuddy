@@ -14,11 +14,14 @@ const WRITE_TOOLS = new Set([
   'edit', 'edit_file', 'str_replace',
   'multiedit', 'multi_edit',
   'notebookedit', 'notebook_edit',
-  'applypatch', 'apply_patch'
+  'applypatch', 'apply_patch',
+  'writefile', 'createfile', 'editfile', 'strreplace',
+  'notebook_path'
 ])
 
 const SHELL_TOOLS = new Set([
-  'bash', 'powershell', 'run_command', 'terminal', 'shell'
+  'bash', 'powershell', 'run_command', 'terminal', 'shell',
+  'runcommand'
 ])
 
 /**

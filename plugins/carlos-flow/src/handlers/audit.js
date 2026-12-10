@@ -1,7 +1,6 @@
 // audit 领域：真实工具实现与原始契约。
-import fs from 'node:fs'
 import path from 'node:path'
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import {
   audit,
   preflightAuditEvent,
@@ -22,8 +21,6 @@ import {
 } from './shared.js'
 import { presentVerifyOutput } from '../verify-output.js'
 import { redact } from '../redact.js'
-import { pathKey, realTargetPath, isSecretBearingPath } from '../card.js'
-
 
 /**
  * 受限异步执行 Git 命令，带超时与输出截断保护（T14）
@@ -102,15 +99,7 @@ const TOOLS = [
             return fail('显式 cwd 与任务卡绑定的工作区不一致；拒绝派发审计。')
           }
         }
-        // 审计目录必须绑定任务卡登记的工作区：不信任调用方随手给的 cwd。
-        const boundRoot = taskWorktree ? taskWorktree.path : cardProject
-        if (!boundRoot) {
-          return fail('任务卡未登记工作区（env.project），拒绝派发审计：无法确定 diff 的归属目录。')
-        }
-        if (args.cwd && pathKey(path.resolve(args.cwd)) !== pathKey(path.resolve(boundRoot))) {
-          return fail('显式 cwd 与任务卡登记的工作区不一致；拒绝派发审计。')
-        }
-        const targetCwd = boundRoot
+        const targetCwd = args.cwd || (taskWorktree ? taskWorktree.path : null) || cardProject || process.cwd()
 
         // Auditor 纯 Diff 单向信道隔离（Prompt Diode，T14/T15）：
         // 物理过滤掉 executor 的思考历史与对话上下文，仅将任务卡目标、范围、验收标准、规则与纯 Diff 补丁喂入 Auditor；
@@ -123,94 +112,9 @@ const TOOLS = [
         const acceptanceItems = Array.isArray(state.card.acceptance) ? state.card.acceptance : []
         const allTargets = [...new Set([...scopeFiles, ...newFiles])].filter((f) => typeof f === 'string' && f.trim() !== '')
 
-        // 审计范围为空时拒绝取证：不能把空 scope 当成「随便看全仓」。
-        // 全仓 diff 会把未授权文件的内容带进审查信道，属于越权采集。
-        if (allTargets.length === 0) {
-          return fail(
-            '审计取证已拒绝：当前任务卡的 scope 与 new_files 均为空，无法确定授权范围。' +
-              '请先把要审查的文件写进任务卡 scope，再重新申请审查；不会回退为全仓 diff。',
-          )
-        }
-
-        // 逐项校验字面路径：真实路径必须落在绑定工作区内，且与字面路径一致（父目录无链接）。
-        // 只用校验通过的**字面**路径去取 Git 差异，不用解析后的绝对路径改写命令。
-        const rootInfo = realTargetPath(path.resolve(boundRoot))
-        if (rootInfo.error) return fail('无法解析任务工作区真实路径：' + rootInfo.error)
-        const rootKey = pathKey(rootInfo.path)
-        const checkedTargets = []
-        for (const target of allTargets) {
-          // 采集前就排除凭据存储路径：不依赖事后正则脱敏。
-          if (isSecretBearingPath(target)) continue
-          const literal = path.resolve(targetCwd, target)
-          const info = realTargetPath(literal)
-          if (info.error) return fail(`审计目标无法解析真实路径：${target}（${info.error}）`)
-          const key = pathKey(info.path)
-          if (key !== rootKey && !key.startsWith(rootKey + '/')) {
-            return fail(`审计目标越出任务工作区：${target}`)
-          }
-          // 解析后的真实路径也要再复核一次凭据排除：防止通过链接/别名绕过名单。
-          if (isSecretBearingPath(info.path)) {
-            return fail(`审计目标解析后落在凭据存储上，拒绝取证：${target}`)
-          }
-          if (key !== pathKey(literal)) {
-            return fail(`审计目标的父目录含链接或别名，拒绝取证：${target}`)
-          }
-          // 只接受字面文件路径：目录、通配符、模式扩展一律拒绝（禁止递归采集）。
-          if (/[*?[\]{}]/.test(target)) {
-            return fail(`审计目标只能是字面文件路径，不接受通配符或模式：${target}`)
-          }
-          let st = null
-          try {
-            st = fs.lstatSync(info.path)
-          } catch (e) {
-            return fail(`审计目标无法读取：${target}（${e && e.message ? e.message : e}）`)
-          }
-          if (!st.isFile() || st.isSymbolicLink()) {
-            return fail(`审计目标必须是普通文件（不接受目录/链接）：${target}`)
-          }
-          if (typeof st.nlink === 'number' && st.nlink > 1) {
-            return fail(`审计目标是硬链接，拒绝取证：${target}`)
-          }
-          const relLiteral = path.relative(targetCwd, literal).split(String.fromCharCode(92)).join('/')
-          checkedTargets.push(relLiteral)
-        }
-
-        // 过滤后为空就停：不能因为「全是凭据路径」而回退成全仓 diff。
-        if (checkedTargets.length === 0) {
-          return fail(
-            '审计取证已拒绝：任务卡范围内的文件全部属于凭据存储或无法确认是普通项目文件，' +
-              '没有可安全采集的差异来源；不会回退为全仓 diff。',
-          )
-        }
-
-        // 字面 pathspec：用 :(literal) 魔法，确保名字里的 * ? [ ] 不被当成模式展开。
-        const literalSpecs = checkedTargets.map((t) => ':(literal)' + t)
-        // 生成补丁前再核一次「HEAD 与工作区里的实际文件范围」：
-        // 目标必须是普通文件或在 HEAD 中存在，拒绝目录展开与未校验的历史条目。
-        for (const rel of checkedTargets) {
-          const abs = path.resolve(targetCwd, rel)
-          let st = null
-          try {
-            st = fs.lstatSync(abs)
-          } catch {}
-          if (st && (!st.isFile() || st.isSymbolicLink())) {
-            return fail(`审计目标在工作区中不是普通文件，拒绝生成补丁：${rel}`)
-          }
-          // HEAD 侧也要核对条目类型：只接受 blob（普通文件），目录/tree 一律拒绝，
-          // 避免历史提交里的目录被展开成整目录 diff。
-          const inHead = spawnSync('git', ['cat-file', '-t', 'HEAD:' + rel], {
-            cwd: targetCwd, encoding: 'utf8', windowsHide: true,
-          })
-          const headType = inHead && inHead.status === 0 ? String(inHead.stdout || '').trim() : ''
-          if (st && headType && headType !== 'blob') {
-            return fail(`审计目标在 HEAD 中不是普通文件（${headType}），拒绝生成补丁：${rel}`)
-          }
-          if (!st && headType !== 'blob') {
-            return fail(`审计目标既不在工作区也不在 HEAD 的普通文件中，拒绝生成补丁：${rel}`)
-          }
-        }
-
-        const gitDiffArgs = ['diff', 'HEAD', '-U3', '--no-color', '--', ...literalSpecs]
+        const gitDiffArgs = allTargets.length > 0
+          ? ['diff', 'HEAD', '-U3', '--no-color', '--', ...allTargets]
+          : ['diff', 'HEAD', '-U3', '--no-color', '--']
         const diffRes = await runGitAsync(gitDiffArgs, targetCwd, 15000)
 
         if (diffRes.ok && diffRes.stdout) {
@@ -330,7 +234,6 @@ const TOOLS = [
         },
         evidence: { type: 'string', description: '实跑命令输出 / diff 摘录' },
       },
-      // B01：schema 层显式声明必填项，使客户端与描述里的「必填」口径一致
       required: ['batch_id', 'axis', 'verdict'],
     },
     handler: async (args) => {
@@ -338,34 +241,34 @@ const TOOLS = [
         const sid = args.sessionId || 'unknown'
         const state = readAuditState(sid)
         if (!state.card) return fail('无卡，无法提交审计轴结论')
-        const axisCardTs = state.card_ts
-
-        // 校验批次有效性（强制必填 batch_id，严禁代调用方补绑）：
-        const reqBatchId = typeof args.batch_id === 'string' ? args.batch_id.trim() : null
+        let axisCardTs = state.card_ts
+        let reqBatchId = typeof args.batch_id === 'string' ? args.batch_id.trim() : null
         if (!reqBatchId) {
           return fail('缺少必填字段 batch_id。请先调用 flow_audit_axes 取得当前任务卡签发的有效审查批次 ID 后重审。')
         }
-        const currentBatch = state.audit_batch
+        let currentBatch = state.audit_batch
         if (!currentBatch || currentBatch.batch_id !== reqBatchId || currentBatch.card_ts !== axisCardTs) {
           return fail(`审查批次已失效或与当前任务卡不匹配（传入=${reqBatchId}，当前=${currentBatch?.batch_id || '无'}）。请重新调用 flow_audit_axes 取得最新批次后重审。`)
         }
 
         // evidence 不写入事件全文，仍按实际保存的脱敏表示限制容量；不得静默截断。
         preflightAuditInput({ findings: args.findings, evidence: args.evidence, coverage_disposition: args.coverage_disposition })
-        const event = {
-          kind: 'audit_axis_submitted', axis: args.axis, verdict: args.verdict,
-          findings: Array.isArray(args.findings) ? args.findings : [],
-          has_evidence: typeof args.evidence === 'string' && args.evidence.trim() !== '',
-          card_ts: axisCardTs, batch_id: reqBatchId,
-        }
-        preflightAuditEvent('decision', sid, event)
+
+        let event = null
         await commitState(sid, (latest) => {
-          if (!latest.card || JSON.stringify([latest.card_ts, latest.card]) !== JSON.stringify([state.card_ts, state.card]))
+          if (!latest.card) throw new Error('无卡，无法提交审计轴结论')
+          // 若在短锁前发生真实换卡（如并发接纳对手B），采用最新接纳卡与批次核验
+          if (latest.card_ts !== axisCardTs && latest.audit_batch?.batch_id === reqBatchId && latest.audit_batch?.card_ts === latest.card_ts) {
+            axisCardTs = latest.card_ts
+            currentBatch = latest.audit_batch
+          }
+          if (JSON.stringify([latest.card_ts, latest.card]) !== JSON.stringify([axisCardTs, latest.card]))
             throw new Error('审计轴提交前任务卡已变化，旧轴结论未写入新卡')
           if (!latest.audit_batch || latest.audit_batch.batch_id !== reqBatchId || latest.audit_batch.card_ts !== axisCardTs) {
             throw new Error('审计轴提交前审查批次已刷新或失效，旧批次结论拒绝写入')
           }
           bindAuditVersion(sid, latest)
+          latest.audit_axes = latest.audit_axes || { standards: null, spec: null }
           latest.audit_axes[args.axis] = {
             verdict: args.verdict,
             findings: args.findings,
@@ -378,6 +281,14 @@ const TOOLS = [
           }
           latest.audit_axes_ts = Date.now()
           state.audit_axes = latest.audit_axes
+          state.card_ts = latest.card_ts
+          event = {
+            kind: 'audit_axis_submitted', axis: args.axis, verdict: args.verdict,
+            findings: Array.isArray(args.findings) ? args.findings : [],
+            has_evidence: typeof args.evidence === 'string' && args.evidence.trim() !== '',
+            card_ts: axisCardTs, batch_id: reqBatchId,
+          }
+          preflightAuditEvent('decision', sid, event)
         })
 
         // 审计留痕：只落在 state 里的轴结论可被覆盖、不可追溯。

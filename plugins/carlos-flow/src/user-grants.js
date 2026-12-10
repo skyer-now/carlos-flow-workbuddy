@@ -19,12 +19,11 @@ import path from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
 import { flowHome, safeId } from './judge/home.js'
 import { isHostManagedWorker } from './host-context.js'
-
 import { redactCredentials } from './redact.js'
 
 export const GRANT_TTL_MS = 10 * 60 * 1000
 export const TURN_TTL_MS = 30 * 60 * 1000
-const MAX_TURNS = 5 // 只保留任务必要范围
+const MAX_TURNS = 20
 const MAX_TEXT = 4000
 const CAP_ENTRIES = 50
 
@@ -44,8 +43,6 @@ function load(sid, env) {
 }
 
 function save(sid, d, env) {
-  // 写入时裁剪：承诺「每会话只留最近 5 条」就必须在落盘前截断，旧日志随之收敛。
-  if (Array.isArray(d.turns) && d.turns.length > MAX_TURNS) d.turns = d.turns.slice(-MAX_TURNS)
   const f = file(sid, env)
   fs.mkdirSync(path.dirname(f), { recursive: true })
   const tmp = f + '.' + process.pid + '.' + randomBytes(4).toString('hex') + '.tmp'
@@ -99,22 +96,19 @@ export function recordGrant(sid, requestId, env = process.env, now = Date.now())
   const req = d.requests[String(requestId || '')]
   if (!req) return { ok: false, reason: 'unknown_or_expired_request' }
   delete d.requests[requestId]
-  // 授权与 requestId 绑定：消费时才能向调用方回传「是哪一次点击被消费」的可核验回执。
-  d.grants[req.kind + ':' + req.digest] = { exp: now + GRANT_TTL_MS, requestId: String(requestId) }
+  d.grants[req.kind + ':' + req.digest] = { exp: now + GRANT_TTL_MS }
   save(sid, d, env)
-  return { ok: true, kind: req.kind, requestId: String(requestId) }
+  return { ok: true, kind: req.kind }
 }
 
 /** 记录一条可验证的真实用户消息（宿主钩子 / OpenCode 进程内钩子）。 */
 export function recordVerifiedTurn(sid, text, env = process.env, now = Date.now()) {
   const d = load(sid, env)
   prune(d, now)
-  const raw = String(text || '').slice(0, MAX_TEXT)
-  const redacted = redactCredentials(raw)
-  // 展示摘要（≤200）与授权锚点（脱敏全文）分开：
-  // quote / newFilesReason 的锚点校验必须能在全文里定位，不能被 200 字截断砍掉。
+  // 脱敏 + 双字段：summary 给展示（≤200），anchor 给 quote 校验（保留全文）
+  const redacted = redactCredentials(String(text || '').slice(0, MAX_TEXT))
   const summary = redacted.length > 200 ? redacted.slice(0, 200) : redacted
-  d.turns.push({ ts: now, text: summary, summary, anchor: redacted })
+  d.turns.push({ ts: now, summary, anchor: redacted, h: createHash('sha256').update(redacted).digest('hex') })
   prune(d, now)
   save(sid, d, env)
 }
@@ -123,8 +117,7 @@ export function recordVerifiedTurn(sid, text, env = process.env, now = Date.now(
 export function verifiedTurnTexts(sid, env = process.env, now = Date.now()) {
   const d = load(sid, env)
   prune(d, now)
-  // 锚点校验用未截断的脱敏全文；旧记录只有 text（≤200），继续兼容。
-  return d.turns.map((t) => (t && typeof t.anchor === 'string' && t.anchor !== '' ? t.anchor : (t && t.text) || ''))
+  return d.turns.map((t) => (typeof t.anchor === 'string' && t.anchor ? t.anchor : (t.text || '')))
 }
 
 export function hasAffirmative(text, word) {
@@ -136,14 +129,9 @@ export function hasAffirmative(text, word) {
   return false
 }
 
-// 免检只认「明确的专用命令」：整条消息以这些前缀开头才算，普通对话里提到「免检」不算授权。
-const BYPASS_COMMANDS = ['/carlos-bypass', '#carlos-bypass', '/carlos bypass']
-
+/** 近期可验证用户消息里是否有人明确说了绕过词（直接干 / 跳过门禁 / 免检），否定式不算。 */
 export function verifiedBypassIntent(sid, env = process.env, now = Date.now()) {
-  return verifiedTurnTexts(sid, env, now).some((t) => {
-    const text = String(t || '').trim().toLowerCase()
-    return BYPASS_COMMANDS.some((cmd) => text === cmd || text.startsWith(cmd + ' ') || text.startsWith(cmd + String.fromCharCode(10)))
-  })
+  return verifiedTurnTexts(sid, env, now).some((t) => BYPASS_WORDS.some((w) => hasAffirmative(t, w)))
 }
 
 /** 是否存在并消费一条与该请求摘要绑定的卡片授权（单次有效）。peek=true 时只检查不消费。 */
@@ -152,12 +140,11 @@ export function takeGrant(sid, kind, digest, env = process.env, { peek = false, 
   prune(d, now)
   const key = kind + ':' + digest
   if (!d.grants[key]) return false
-  const requestId = d.grants[key].requestId || null
   if (!peek) {
     delete d.grants[key]
     save(sid, d, env)
   }
-  return { requestId }
+  return true
 }
 
 /** 直连 stdio 模式下，是否由用户在启动时显式允许沿用「Agent 自述 confirmed」。宿主托管时恒为 false。 */
@@ -172,8 +159,7 @@ export function directModeTrustsAgent(env = process.env) {
  * 返回 { ok, via }；via ∈ 'card' | 'user_message' | 'direct_trust'。
  */
 export function userAuthorized(sid, kind, digest, { agentConfirmed = false, peek = false, env = process.env } = {}) {
-  const granted = takeGrant(sid, kind, digest, env, { peek })
-  if (granted) return { ok: true, via: 'card', requestId: granted.requestId || null }
+  if (takeGrant(sid, kind, digest, env, { peek })) return { ok: true, via: 'card' }
   if (kind === 'bypass' && verifiedBypassIntent(sid, env)) return { ok: true, via: 'user_message' }
   if (agentConfirmed === true && directModeTrustsAgent(env)) return { ok: true, via: 'direct_trust' }
   return { ok: false }

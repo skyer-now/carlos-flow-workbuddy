@@ -27,6 +27,6 @@ description: Carlos 工作流门禁护航技能。在 WorkBuddy 会话中，凡�
 2. **写前受控保护**：
    在 Git 受控项目中，未开卡或修改超出 `scope` 范围的文件将被写前钩子自动阻断。
 3. **危险命令保护**：
-   执行诸如 `git reset --hard`、`rm -rf` 等破坏性命令时，WorkBuddy 将自动弹窗请用户单次确认。
+   执行诸如 `git reset --hard`、`rm -rf` 等破坏性命令时，WorkBuddy 将由规则直接硬阻断拦截。
 4. **验证与结案**：
    代码修改完成后，必须调用 `carlos_verify` 真实运行验证命令，全部通过后方可结束任务。

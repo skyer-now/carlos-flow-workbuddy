@@ -33,28 +33,26 @@ const CREDENTIAL_PATTERNS = [
   [/\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z_]{10,}\b/g, '<凭据>'],
   [/\bnpm_[0-9A-Za-z]{30,}\b/g, '<凭据>'],
   [/\bSK[0-9a-fA-F]{32}\b/g, '<凭据>'],
-  // 键值与自然语言引述形态：兼顾 JSON（"password": "x"）、命令行（password=x）与自然语言（密码是xxx / 密码：xxx / password is xxx）。
-  //   · 分隔符同时覆盖中文全角 ：/＝（中文输入法下最常见，之前漏脱敏）；
-  //   · `is` 必须带词边界 \bis\b：否则 "tokenism"/"password isnot" 这类自然语言会被误判成凭据。
+  // 键值与自然语言引述形态：兼顾带引号的多词值（"foo bar"）、带转义引号、未闭合值、反斜杠续行与截断未配对反斜杠、JSON、命令行与自然语言（支持全角冒号与跨行）
   [
-    /((?:"|')?(?:password|passwd|pwd|token|secret|api[_-]?key|authorization|access[_-]?key|private[_-]?key|accountkey|connection[_-]?string|auth[_-]?token)(?:"|')?\s*(?:[:=：＝]|\bis\b|是|为)\s*)(?:"|')?[^\s"',;}]+/gi,
+    /((?:"|'|`)?(?:password|passwd|passphrase|pass|pwd|token|secret|api[_-]?key|auth|authorization|access[_-]?key|private[_-]?key|accountkey|connection[_-]?string|auth[_-]?token)(?:"|'|`)?\s*(?:[:=：＝]|\bis\b|是|为)\s*)(?:"(?:\\(?:[\s\S]|$)|[^"\\])*(?:"|$)|'(?:\\(?:[\s\S]|$)|[^'\\])*(?:'|$)|`(?:\\(?:[\s\S]|$)|[^`\\])*(?:`|$)|[^\s"',;}]+)/gi,
     '$1<凭据>',
   ],
   [
-    /((?:密码|口令|密钥|令牌|私钥)\s*(?:[:=：＝]|是|为)\s*)(?:"|')?[^\s"',;}]+/gi,
+    /((?:密码|口令|密钥|令牌|私钥)\s*(?:[:=：＝]|是|为)\s*)(?:"(?:\\(?:[\s\S]|$)|[^"\\])*(?:"|$)|'(?:\\(?:[\s\S]|$)|[^'\\])*(?:'|$)|`(?:\\(?:[\s\S]|$)|[^`\\])*(?:`|$)|[^\s"',;}]+)/gi,
     '$1<凭据>',
   ],
 ]
 
 /**
- * 敏感键判定（唯一一份）：state.js 的 state 字段脱敏与 judge/ledger.js 的账本字段共用。
+ * 敏感键判定（唯一一份）：state.js 的字段脱敏与 judge/ledger.js 的账本字段共用。
  *
- * 为什么不能继续用「子串包含 key/token/pass」：
- *   · `verify_passed` 含 `pass` → 被整值换成字符串 "[脱敏]" → 读回时是 truthy 字符串，
- *     布尔语义被静默破坏（门禁可能把「没验证」读成「已通过」）；
- *   · `bypassToken` 以 `bypass` 开头 → 被旧的 `^bypass` 豁免直接放行 → 令牌**漏脱敏**；
- *   · `monkey` / `passed` 这类普通键被误伤，日志可读性被无谓牺牲。
- * 规则改为：规范化后**精确命中**，或命中明确的后缀，或分隔段里出现独立的 `key`。
+ * 口径（2026-12-10 恢复）：
+ *   · 规范化后**精确命中**敏感名；
+ *   · 或命中明确后缀（token/secret/password/…），要求比后缀更长，避免空键全命中；
+ *   · 或分隔段里出现独立的 key（db_key / apiKey / private_key），不误伤 monkey / hockey。
+ * 不采用「子串包含 pass/token」的宽口径：那会把 verify_passed 整值换成字符串，
+ * 破坏布尔语义，也会让 bypassToken 这类令牌漏脱敏。
  */
 const SENSITIVE_KEY_EXACT = new Set([
   'password', 'passwd', 'pwd', 'passphrase', 'token', 'secret', 'credential', 'credentials',
@@ -80,9 +78,7 @@ export function isSensitiveKey(k) {
     if (typeof k !== 'string' || k === '') return false
     const n = k.toLowerCase().replace(/[^a-z0-9]/g, '')
     if (SENSITIVE_KEY_EXACT.has(n)) return true
-    // 后缀匹配要求比前缀更长：`token` 本身已经被 exact 覆盖，避免空键全命中
-    if (SENSITIVE_KEY_SUFFIX.some((s) => n.length > s.length && n.endsWith(s))) return true
-    // db_key / apiKey / private_key：分隔段里有独立的 key；不误伤 monkey / hockey
+    if (SENSITIVE_KEY_SUFFIX.some((sfx) => n.length > sfx.length && n.endsWith(sfx))) return true
     const segs = keySegments(k)
     if (segs.length > 1 && segs.includes('key')) return true
     return false

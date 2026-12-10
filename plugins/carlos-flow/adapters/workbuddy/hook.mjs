@@ -13,10 +13,12 @@
 //   · 只有明确的未知**事件名**（如 SessionStart）才放行，因为那不是工具调用，拦了会打断宿主
 
 import { extractHostContext } from './host.mjs'
-import { injectTrustedSession, buildUserPromptContext } from './session.mjs'
+import { injectTrustedSession, buildUserPromptContext, detectBypassCommand } from './session.mjs'
 import { evaluatePreflight } from './preflight.mjs'
 import { evaluateStop } from './stop.mjs'
-import { loadState, isBypassed } from '../../src/state.js'
+import { recordHookAudit } from './audit.mjs'
+import { maybeRunMaintenance } from './maintenance.mjs'
+import { loadState, saveState, isBypassed } from '../../src/state.js'
 
 const DENY_TEXT = '[Carlos 阻断] 钩子输入无法解析或内部异常，fail-closed 拒绝本次操作。'
 
@@ -30,32 +32,12 @@ const APPROVAL_KEY = 'codebuddy.ai/approval'
 const APPROVAL_META = { policyId: 'carlos-confirm', category: 'carlosGate', kind: 'carlos_confirm' }
 
 /**
- * 把 preflight 的 ask 语义翻译成宿主可执行的决策。
- * @returns {{permissionDecision:string, permissionDecisionReason:string, approval?:object}}
+ * 把 preflight 的规则判定直接映射为 allow 或 deny（v10 去除确认机制）。
  */
 export function resolveHostPermission(ctx, reason) {
-  let bypassed = false
-  try {
-    bypassed = isBypassed(loadState(ctx && ctx.sessionId))
-  } catch (e) {
-    // 状态读不出来就按未免检处理：宁可多阻断，不可静默放行。
-    // 但必须留下痕迹，否则免检用户会“永久被阻且查不到原因”。
-    // sessionId 来自宿主载荷，写日志前必须抹掉换行，防止伪造日志行。
-    const sid = String((ctx && ctx.sessionId) || '-').replace(/[\r\n\u2028\u2029]/g, '_').slice(0, 120)
-    const msg = e instanceof Error ? e.message : String(e)
-    process.stderr.write(`CARLOS_WB_HOOK state_read_failed session=${sid} err=${String(msg).replace(/[\r\n\u2028\u2029]/g, ' ')}\n`)
-    bypassed = false
-  }
-  if (bypassed) {
-    return {
-      permissionDecision: 'allow',
-      permissionDecisionReason: `[Carlos 免检] 用户已显式开启免检通道，放行本轮需确认操作。原始判定：${stripTag(reason)}`,
-    }
-  }
   return {
     permissionDecision: 'deny',
-    permissionDecisionReason: `[Carlos 需确认] ${stripTag(reason)} 本机宿主不支持钩子「询问」决策（ask 会被当成放行），已按 fail-closed 阻断。确认方式：先 $门禁 开卡并把该路径纳入卡内范围，或显式开启免检通道后重试。`,
-    approval: { ...APPROVAL_META },
+    permissionDecisionReason: `[Carlos 阻断] ${stripTag(reason)} 这是敏感操作，门禁已自动拦截。请在任务卡中显式声明该范围或自行修改。`,
   }
 }
 
@@ -124,6 +106,22 @@ export async function handlePayload(raw) {
       if (approval) hookOutput[APPROVAL_KEY] = approval
       if (injection.rewritten) hookOutput.updatedInput = injection.input
 
+      // 钩子层留痕：以前 allow/deny 都不写任何东西，导致“钩子跑了但链路查不到”。
+      // bypass 必须读真实状态，不能用理由里是否出现“免检”字样判断（阻断理由本身会教用户怎么开免检）。
+      let bypassedNow = false
+      try {
+        bypassedNow = isBypassed(loadState(ctx.sessionId, ctx.cwd))
+      } catch {
+        bypassedNow = false
+      }
+      recordHookAudit({
+        sessionId: ctx.sessionId,
+        kind: 'pre_tool_use',
+        decision,
+        bypass: bypassedNow,
+        detail: `${ctx.toolName || '-'} | ${reason || ''}`,
+      })
+
       return {
         exitCode: decision === 'deny' ? 2 : 0,
         stdout: JSON.stringify({ hookSpecificOutput: hookOutput }),
@@ -137,14 +135,50 @@ export async function handlePayload(raw) {
       return { exitCode: 0, stdout: JSON.stringify({ allowed: true }) }
     }
 
-    // 3. UserPromptSubmit：注入权威 session_id 与开卡引导
+    // 3. UserPromptSubmit：注入权威 session_id、开卡引导、免检开关与钩子层审计
     if (event === 'UserPromptSubmit' || event === 'user_prompt_submit') {
+      const cmd = detectBypassCommand(ctx.prompt)
+      let bypassed = false
+      let bypassNote = ''
+
+      if (cmd) {
+        try {
+          const state = loadState(ctx.sessionId, ctx.cwd)
+          state.bypass = cmd === 'on'
+          state.bypass_ts = Date.now()
+          state.bypass_reason = 'workbuddy-prompt'
+          saveState(ctx.sessionId, state, ctx.cwd)
+          bypassNote = cmd === 'on' ? '已开启免检' : '已关闭免检'
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e)
+          process.stderr.write(`CARLOS_WB_HOOK bypass_toggle_failed session=${String(ctx.sessionId || '-').replace(/[\r\n]/g, '_')} err=${String(msg).replace(/[\r\n]/g, ' ')}\n`)
+          bypassNote = '免检开关落盘失败'
+        }
+      }
+
+      try {
+        bypassed = isBypassed(loadState(ctx.sessionId, ctx.cwd))
+      } catch {
+        bypassed = false
+      }
+
+      recordHookAudit({
+        sessionId: ctx.sessionId,
+        kind: 'user_prompt_submit',
+        decision: bypassed ? 'allow' : 'deny',
+        bypass: bypassed,
+        detail: bypassNote ? `${bypassNote}` : 'prompt injected',
+      })
+
+      // 节流归档（24h 一次、同步但有条数上限）；失败不影响本次消息
+      maybeRunMaintenance()
+
       return {
         exitCode: 0,
         stdout: JSON.stringify({
           hookSpecificOutput: {
             hookEventName: 'UserPromptSubmit',
-            additionalContext: buildUserPromptContext(ctx),
+            additionalContext: buildUserPromptContext(ctx, { bypassed }),
           },
         }),
       }

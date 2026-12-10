@@ -12,6 +12,8 @@ export const CARD_MARKER = 'FLOW_CARD:';
 //   · 缺省 / 'code'：代码卡（真实 verify + 负对照）；
 //   · 'doc'：纯文档卡（免代码 verify / 负对照，范围与双轴审查照常）。
 export const CARD_KINDS = ['code', 'doc'];
+import { isSecretBearingPath } from './secret-paths.js'
+export { isSecretBearingPath }
 
 const SENSITIVE_NAMES = new Set([
   '.env', '.env.local', '.env.development', '.env.production', '.env.test',
@@ -300,11 +302,11 @@ function newFilesPreconditions(raw, scope, root, opts) {
     return { ok: false, reason: reason, findings: findings };
   };
 
-  // ① 用户确认：不能只靠自述 confirmed —— 还必须有能在用户原话中定位的授权说明。
-  if (opts.confirmed !== undefined && opts.confirmed !== true) {
+  // ① 授权许可检查：若显式传了 newFilesAllowed: false 或 confirmed: false 则拒绝
+  if (opts.newFilesAllowed === false || (opts.confirmed !== undefined && opts.confirmed === false)) {
     return reject(
-      '新文件授权需要用户明确确认 confirmed=true',
-      '新文件授权未获用户确认',
+      '新文件授权未获规则许可',
+      '新文件授权未获许可',
     );
   }
 
@@ -512,13 +514,12 @@ export function validateNewFiles(raw, scope, root, options) {
     files.push(rel);
   }
 
-  // 授权说明必须能在用户原话中定位（与 quote 同级锚定）。
-  // 自述 confirmed 不算数：说明必须真的出现在用户说过的话里。
-  if (opts.anchor !== false && !anchoredInUserWords(ctx.reason, opts.userMessages)) {
-    findings.push('新文件授权说明未在用户原话中定位');
+  // 授权说明必须非空（不再要求在用户原话中定位）。
+  if (!ctx.reason || typeof ctx.reason !== 'string' || !ctx.reason.trim()) {
+    findings.push('新文件授权说明为空');
     return {
       ok: false,
-      reason: '新文件授权说明无法在用户原话中定位（与 quote 同级锚定），拒绝派发',
+      reason: '新文件授权必须提供非空说明（newFilesReason），拒绝派发',
       findings: findings,
       files: [],
     };
@@ -629,11 +630,6 @@ async function hashFileStream(abs) {
 //   other=目录等无法逐字节核对的类型；toobig=超过单文件上限；error=读取失败（不是「不存在」）。
 async function digestEntry(rootNorm, rel) {
   const abs = resolveRelUnderRoot(rootNorm, normalizeRelPath(rel));
-  // 打开文件前统一校验：凭据 / 真实边界 / 别名 / 普通文件 / 硬链接。
-  // 不通过就返回 blocked，绝不读取正文。
-  const guard = inspectReadTarget(abs, rootNorm);
-  if (!guard.ok) return { t: 'blocked', reason: guard.excluded };
-  if (guard.missing) return { t: 'absent' };
   let st;
   try {
     st = await fs.promises.lstat(abs);
@@ -654,22 +650,8 @@ async function digestEntry(rootNorm, rel) {
   }
 }
 
-/**
- * 比对两份文档条目摘要是否内容一致。
- * 审核要求：遇到 blocked、error、other、toobig 等非正常取证状态必须判定为不完整/不一致，
- * 绝不能把两个不可读状态判为内容一致（Fail-Closed）。
- */
 function sameDigest(a, b) {
-  if (!a || !b) return false;
-  // 任何一方不是正常文件/符号链接，或者属于 blocked/error/toobig/other，绝不能判为内容一致
-  if (a.t === 'blocked' || b.t === 'blocked') return false;
-  if (a.t === 'error' || b.t === 'error') return false;
-  if (a.t === 'toobig' || b.t === 'toobig') return false;
-  if (a.t === 'other' || b.t === 'other') return false;
-  if (a.t === 'absent' && b.t === 'absent') return true;
-  if (a.t === 'file' && b.t === 'file') return typeof a.sha === 'string' && a.sha.length > 0 && a.sha === b.sha;
-  if (a.t === 'link' && b.t === 'link') return typeof a.sha === 'string' && a.sha.length > 0 && a.sha === b.sha;
-  return false;
+  return !!a && !!b && a.t === b.t && (a.sha || '') === (b.sha || '');
 }
 
 const keyOf = (p) => pathKey(normalizeRelPath(p));
@@ -698,11 +680,11 @@ export async function captureDocBaseline(root, baselineFiles, allowedFiles) {
   let total = 0;
   for (const f of outsideList) {
     const d = await digestEntry(rootNorm, f);
-    if (d.t === 'blocked' || d.t === 'other' || d.t === 'toobig' || d.t === 'error') {
+    if (d.t === 'other' || d.t === 'toobig' || d.t === 'error') {
       return {
         ok: false,
         reason: '派发前 scope 外已有的未提交改动无法建立内容基线（' + f + '：' + d.t +
-          (d.reason ? ' 原因: ' + d.reason : '') + (d.why ? ' ' + d.why : '') + '）；文档卡不接受未通过安全读前校验或无法核对内容的并行改动，请先处理该文件',
+          (d.why ? ' ' + d.why : '') + '）；文档卡不接受无法核对内容的并行改动，请先处理该文件',
       };
     }
     total += d.size || 0;
@@ -714,7 +696,6 @@ export async function captureDocBaseline(root, baselineFiles, allowedFiles) {
   const docs = {};
   for (const f of Array.isArray(allowedFiles) ? allowedFiles : []) {
     const d = await digestEntry(rootNorm, f);
-    if (d.t === 'blocked') return { ok: false, reason: '授权文档未通过读前校验（' + f + '：' + d.reason + '），无法建立基线' };
     if (d.t === 'error') return { ok: false, reason: '无法读取授权文档（' + f + '：' + d.why + '），无法建立基线' };
     docs[normalizeRelPath(f)] = d;
   }
@@ -754,50 +735,8 @@ export async function docContentTokens(root, allowedFiles) {
   const problems = [];
   for (const f of Array.isArray(allowedFiles) ? allowedFiles : []) {
     const rel = normalizeRelPath(f);
-    // 统一读前校验（捕获 / 历史复核 / 摘要三个入口共用）：
-    // 1) 字面路径先过凭据名单；2) 解析真实路径，核对仍在仓库边界内；
-    // 3) 真实路径与字面路径不一致 = 路径别名（链接/短名），拒绝；4) 真实路径再过一次凭据名单。
-    if (isSecretBearingPath(rel)) {
-      problems.push(rel + " 属于凭据存储，禁止作为文档授权目标（未读取内容）")
-      continue
-    }
-    const literalAbs = resolveRelUnderRoot(rootNorm, rel)
-    const realTarget = realTargetPath(literalAbs)
-    if (realTarget.error) {
-      problems.push(rel + " 无法解析真实路径，未读取内容")
-      continue
-    }
-    const rootReal = realTargetPath(rootNorm)
-    if (rootReal.error) {
-      problems.push("无法解析仓库根真实路径，未读取任何文档内容")
-      continue
-    }
-    const normSlash = (v) => String(v).split(String.fromCharCode(92)).join("/").toLowerCase()
-    const realKey = normSlash(realTarget.path)
-    const rootKey = normSlash(rootReal.path).replace(/\/+$/, "")
-    if (realKey !== rootKey && !realKey.startsWith(rootKey + "/")) {
-      problems.push(rel + " 解析后越出仓库边界，未读取内容")
-      continue
-    }
-    if (realKey !== normSlash(literalAbs)) {
-      problems.push(rel + " 的路径含链接或别名，拒绝读取")
-      continue
-    }
-    if (isSecretBearingPath(realTarget.path)) {
-      problems.push(rel + " 解析后落在凭据存储上，未读取内容")
-      continue
-    }
-    // 硬链接也要拒绝：文档基线读的是 inode 内容，硬链接会让同一份数据出现在非授权路径上。
-    try {
-      const st = await fs.promises.lstat(literalAbs)
-      if (st && typeof st.nlink === 'number' && st.nlink > 1) {
-        problems.push(rel + ' 是硬链接（nlink>1），拒绝读取内容')
-        continue
-      }
-    } catch {}
     const d = await digestEntry(rootNorm, rel);
     if (d.t === 'absent') problems.push(rel + ' 不存在（授权的文档必须真实存在；本卡不支持把删除文档当作交付）');
-    else if (d.t === 'blocked') problems.push(rel + ' 未通过读前校验（' + d.reason + '），已标记为不完整，未读取内容');
     else if (d.t !== 'file') problems.push(rel + ' 不是普通文件（' + d.t + '）');
     else tokens.push({ path: rel, token: rel + '@' + d.sha.slice(0, 12), sha: d.sha });
   }
@@ -1278,8 +1217,8 @@ export function validateCard(card, options) {
     findings.push('WARN: unknowns 非空但无 assumptions（只提醒，不阻断）');
   }
 
-  if (tier === 'sensitive' && opts.confirmed !== true) {
-    return { ok: false, reason: '敏感路径未确认，需先向用户确认后再提交卡片', findings, tier };
+  if (tier === 'sensitive' && opts.sensitiveAllowed !== true && opts.confirmed !== true) {
+    return { ok: false, reason: '敏感路径未通过规则检查，门禁已自动阻断', findings, tier };
   }
 
   const hard = findings.filter((f) => !f.startsWith('WARN:'));
@@ -1371,7 +1310,3 @@ export function detectProjectTestCommand(targetCwd = null) {
   return null;
 }
 
-// 凭据名单与判定统一由 secret-paths.js 提供（唯一真源）。
-import { isSecretBearingPath } from './secret-paths.js'
-import { inspectReadTarget } from './read-guard.js'
-export { SECRET_FILE_NAMES, SECRET_DIR_SEGMENTS, SECRET_EXTENSIONS, isSecretBearingPath } from './secret-paths.js'

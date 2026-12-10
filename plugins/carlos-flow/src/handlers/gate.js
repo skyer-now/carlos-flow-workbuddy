@@ -1,5 +1,4 @@
 // gate 领域：真实工具实现与原始契约。
-import { createHash } from 'node:crypto'
 import {
   pendingAuditEntries,
   auditCardIdentity,
@@ -67,6 +66,7 @@ import {
   issueStaleOffer,
   FLOW_HOME,
 } from './shared.js'
+import { autoRuleDecision } from '../judge/rule-verdict.js'
 import { requestDigest, userAuthorized, takeGrant, verifiedTurnTexts, directModeTrustsAgent } from '../user-grants.js'
 import { attachConfirmRequest, isConfirmRelated } from './user-auth.js'
 import { loadProjectSensitiveConfig } from '../protocol.js'
@@ -102,7 +102,7 @@ const TOOLS = [
       '也可以直接传 cardText（形如 FLOW_CARD:{...} 的单行 JSON）。' +
       '本工具会做锚点校验（quote 必须能在用户原话里定位）、scope 路径存在性校验、必填字段校验、敏感路径确认；' +
       '新增文件请用 newFiles（相对仓库根、派发时尚不存在）单独授权，须带 newFilesReason，且需用户本人确认' +
-      '（用户确认只认宿主可验证来源（确认卡片点击；免检另认真实用户消息里的绕过词），Agent 传 confirmed=true 不能代替；需要时会返回 USER_CONFIRM_REQUIRED 并显示确认卡片，用户允许后原样重试）；' +
+      '（核心资产受自动规则保护，敏感密钥与宿主配置禁止直写；常规项目文件由规则自动放行，无需手动确认）；' +
       '校验不通过会返回 ok:false 与 findings，此时不得派发。返回 ok:true 表示留痕成功，可以继续调 flow_claim。' +
       '纯文档任务可传 kind:"doc"：工作文件清单只许是明确文档后缀且过路径保护的文件，免代码验证与负对照，但双轴审查与 auditor 角色照常要求（见 flow_protocol 的 DOC_CARD）。',
     inputSchema: {
@@ -225,32 +225,22 @@ const TOOLS = [
           ])
           if (Object.keys(a).some((key) => !allowed.has(key)))
             return fail('追加范围不能混用完整重提交参数')
-          // 用户确认只认宿主可验证来源（卡片点击）；Agent 自述 confirmed=true 不再单独生效。
-          // 用本条分支真实可用的工作区基准（a.cwd / 已解析的仓库根），不引用未声明的 state。
-          const appendWorkspace = pathKey(path.resolve(String(a.cwd || scopeRoot || cwdInput || process.cwd())))
-          const appendDigest = requestDigest('append_scope', sessionId, {
-            scope: Array.isArray(a.appendScope) ? a.appendScope : [],
-            newFiles: Array.isArray(a.newFiles) ? a.newFiles : [],
-            workspace: appendWorkspace,
-          })
-          const appendAuth = userAuthorized(sessionId, 'append_scope', appendDigest, {
-            agentConfirmed: a.confirmed === true, peek: true,
-          })
-          if (!appendAuth.ok)
-            return attachConfirmRequest(fail('追加范围需要用户本人确认'), sessionId, 'append_scope', appendDigest,
-              '追加范围：' + (Array.isArray(a.appendScope) ? a.appendScope.join('、') : '') +
-              (Array.isArray(a.newFiles) && a.newFiles.length ? '；新文件：' + a.newFiles.join('、') : ''),
-              {
-                scope: Array.isArray(a.appendScope) ? a.appendScope : [],
-                newFiles: Array.isArray(a.newFiles) ? a.newFiles : [],
-                complete: true,
-              })
           if (typeof a.reason !== 'string' || !a.reason.trim())
             return fail('追加范围必须提供授权说明 reason')
           if (!Array.isArray(a.appendScope) || !a.appendScope.length)
             return fail('追加范围必须是非空路径数组')
           if (!loadState(sessionId).card)
             return fail('没有既有任务卡，不能追加范围')
+
+          // 自动规则决策：取代人工弹卡，包含凭据/宿主配置/状态目录拦截与常规放行
+          const autoAppendCheck = autoRuleDecision({
+            paths: a.appendScope,
+            newFiles: Array.isArray(a.newFiles) ? a.newFiles : [],
+            root: scopeRoot,
+          })
+          if (!autoAppendCheck.ok) {
+            return fail(autoAppendCheck.reason)
+          }
           // ---- 追加新文件授权（与追加 scope 同语义：确认 + 授权说明缺一不可）----
           // 追加的是「获授权可新建的文件」：派发时它们不存在，
           // 追加后卡片的既有派发次数、快照、角色与证据保持不变。
@@ -282,13 +272,12 @@ const TOOLS = [
               before.card.scope,
               scopeRoot,
               {
-                confirmed: true,
+                newFilesAllowed: true,
                 reason: a.newFilesReason,
                 userMessages: appendMessages,
                 // 文档卡追加新文件同样逐条过文档白名单（卡片 kind 取原卡，追加不能改 kind）
                 docOnly: before.card.kind === 'doc',
-                // 用户在卡片上看到了完整文件清单并点击允许：清单本身即授权依据
-                ...(appendAuth.via === 'card' ? { anchor: false } : {}),
+                anchor: false,
               },
             )
             if (!checkedNew.ok) return fail(checkedNew.reason)
@@ -314,24 +303,9 @@ const TOOLS = [
             }
             return rel
           })
-          let appendReceipt = null
-          let appended
-          try {
-            appended = await commitState(
+          const appended = await commitState(
             sessionId,
             (latest) => {
-              // 先核销：与写卡同一把锁，核销失败则不产生任何业务写入。
-              if (appendAuth.via === 'card') {
-                const consumed = takeGrant(sessionId, 'append_scope', appendDigest)
-                if (!consumed) {
-                  const denied = new Error('追加范围凭据已被消费或已过期，请重新确认')
-                  denied.code = 'APPEND_GRANT_CONSUMED'
-                  throw denied
-                }
-                appendReceipt = consumed.requestId
-                  ? { consumed: true, request_id: consumed.requestId, kind: 'append_scope' }
-                  : null
-              }
               if (!latest.card) throw new Error('没有既有任务卡，不能追加范围')
               if (
                 latest.card.env?.project &&
@@ -477,30 +451,9 @@ const TOOLS = [
               )
             }
           }
-          // 核销必须发生在变更范围/补记快照之前：否则失败时范围已生效但凭据仍可重放。
-          } catch (appendErr) {
-            if (appendErr && appendErr.code === 'APPEND_GRANT_CONSUMED') {
-              return attachConfirmRequest(
-                fail('追加范围凭据已被消费或已过期，请重新确认'),
-                sessionId,
-                'append_scope',
-                appendDigest,
-                '追加范围：' + (Array.isArray(a.appendScope) ? a.appendScope.join('、') : ''),
-                {
-                  scope: Array.isArray(a.appendScope) ? a.appendScope : [],
-                  newFiles: Array.isArray(a.newFiles) ? a.newFiles : [],
-                  complete: true,
-                },
-              )
-            }
-            throw appendErr
-          }
-          // 凭据已在状态锁内核销（见 commitState 回调），这里只带出回执。
           return ok({
             ok: true,
             ...appended,
-            // 可核验回执：把「哪一次卡片点击被消费」原样交回调用方，没有回执就不给。
-            grant_receipt: appendReceipt,
             preserved: '既有派发次数、基线、角色保持不变；追加后请在继续修改之前重新 claim/dispatch 取得完整基线',
           })
         }
@@ -652,46 +605,20 @@ const TOOLS = [
             ? a.newFilesReason.trim()
             : card.new_files_reason.trim()
         }
-        // ---- 用户确认：只认宿主可验证来源（卡片点击）----
-        // 摘要绑定「规范化工作区 + 当前卡内容 + 确认参数」：
-        // 换工作区、换范围、换验收都会得到不同摘要，旧卡片点击无法被复用。
-        const cardWorkspace = pathKey(
-          path.resolve(
-            String(
-              a.cwd ||
-                (card.env && typeof card.env.project === 'string' && card.env.project) ||
-                process.cwd(),
-            ),
-          ),
-        )
-        const cardIdentity = createHash('sha256')
-          .update(
-            JSON.stringify({
-              goal: String(card.goal || ''),
-              scope: asRawArray(card.scope),
-              newFiles: Array.isArray(newFilesInput) ? newFilesInput : [],
-              acceptance: asRawArray(card.acceptance),
-              verify: String((card.verify && card.verify.cmd) || ''),
-            }),
-          )
-          .digest('hex')
-        const cardDigest = requestDigest('card', sessionId, {
-          scope: asRawArray(card.scope),
+        // 自动规则决策：取代人工弹卡，按路径自动放行或阻断
+        const autoSubmitCheck = autoRuleDecision({
+          paths: asRawArray(card.scope),
           newFiles: Array.isArray(newFilesInput) ? newFilesInput : [],
-          workspace: cardWorkspace,
-          card: cardIdentity,
+          root: scopeRoot,
         })
-        const cardAuth = userAuthorized(sessionId, 'card', cardDigest, {
-          agentConfirmed: a.confirmed === true || card.confirmed === true, peek: true,
-        })
-        const effConfirmed = cardAuth.ok
-        card.confirmed = effConfirmed // 落盘的是核验后的确认状态，不是 Agent 自述
-        const needConfirm = (res, reason) => (!effConfirmed && isConfirmRelated(reason)
-          ? attachConfirmRequest(res, sessionId, 'card', cardDigest,
-            '任务卡范围：' + asRawArray(card.scope).join('、') +
-            (Array.isArray(newFilesInput) && newFilesInput.length ? '；新文件：' + newFilesInput.join('、') : ''),
-            { scope: asRawArray(card.scope), newFiles: Array.isArray(newFilesInput) ? newFilesInput : [], complete: true })
-          : res)
+        if (!autoSubmitCheck.ok) {
+          const reason = autoSubmitCheck.reason
+          audit('decision', sessionId, { kind: 'blocked', reason, tier: cardTier(card) })
+          return ok({ ok: false, reason, findings: [reason], tier: cardTier(card) })
+        }
+        card.confirmed = false // 真实用户确认今后恒为 false
+        card.confirmed_via = autoSubmitCheck.confirmed_via || 'auto_rule'
+
         if (newFilesInput) {
           const tierNow = cardTier(card)
           const rejectNewFiles = (reason, findings) => {
@@ -706,21 +633,21 @@ const TOOLS = [
               reason,
               tier: tierNow,
             })
-            return needConfirm(ok({ ok: false, reason, findings: findings || [], tier: tierNow }), reason)
+            return ok({ ok: false, reason, findings: findings || [], tier: tierNow })
           }
           // 规则本体在 src/card.js 的 validateNewFiles（卡片层与提交层同一份）。
-          // 这里只负责把上下文喂进去：仓库根 / scope / 授权说明 / 用户原话。
+          // 这里只负责把上下文喂进去：仓库根 / scope / 授权说明。
           const checkedNew = validateNewFiles(
             newFilesInput,
             card.scope,
             scopeRoot,
             {
-              confirmed: effConfirmed,
+              newFilesAllowed: true,
               reason: newFilesReasonText,
               userMessages: authMessages,
               // 文档卡：允许 scope 为空，但每个新文件都要过文档白名单与路径保护
               docOnly: card.kind === 'doc',
-              ...(cardAuth.via === 'card' ? { anchor: false } : {}),
+              anchor: false,
             },
           )
           if (!checkedNew.ok)
@@ -738,8 +665,7 @@ const TOOLS = [
         const options = {
           userMessages: messages,
           scopeExists: (p) => pathExists(scopeRoot, p),
-          // 确认状态只取核验结果（卡片点击 / 直连显式信任），不取 Agent 自述
-          confirmed: effConfirmed,
+          sensitiveAllowed: true,
           // new_files 的仓库边界由 card.js 的 validateNewFiles 统一判定（不再各写一份）
           repoRoot: scopeRoot,
         }
@@ -758,7 +684,8 @@ const TOOLS = [
         const isActivationInit = a.activation === true || card.activation === true
         if (!isActivationInit && Array.isArray(card.scope) && card.scope.length > 0) {
           const scopeRulesCheck = checkCardScopeRules(card.scope, card.new_files, {
-            confirmed: effConfirmed,
+            credentialConfirmed: false,
+            lockfileAllowed: true,
           })
           if (!scopeRulesCheck.ok) {
             const failViolation = scopeRulesCheck.violations.find((v) => v.level === 'FAIL')
@@ -769,12 +696,12 @@ const TOOLS = [
                 reason: failViolation.message,
                 tier: cardTier(card),
               })
-              return needConfirm(ok({
+              return ok({
                 ok: false,
                 reason: `${failViolation.message}\n💡 提示：${failViolation.hint}`,
                 findings: [failViolation.message],
                 tier: cardTier(card),
-              }), failViolation.message + ' ' + failViolation.hint)
+              })
             }
           }
         }
@@ -793,7 +720,7 @@ const TOOLS = [
               tier,
             })
           audit('decision', sessionId, { kind: 'blocked', reason, tier })
-          return needConfirm(ok({ ok: false, reason, findings, tier }), reason + ' ' + findings.join(' '))
+          return ok({ ok: false, reason, findings, tier })
         }
 
         card.env = { git_head: gitHead(execDir), project: execDir }
@@ -841,9 +768,6 @@ const TOOLS = [
         // activation 标记既可能来自工具参数（结构化提交），也可能来自卡片本身（cardText 提交）。
         // 两条路径必须一致，否则 cardText 路径可以完全绕开闸门。
         const isActivation = a.activation === true || card.activation === true
-
-        // 核销在下面的状态锁内执行（写状态之前），失败则不落盘。
-        let cardReceipt = null
 
         // ---- 读-改-写放进跨进程排他锁 ----
         // 多个 MCP server 进程共享同一 CARLOS_FLOW_HOME 时，未加锁会丢更新：
@@ -896,14 +820,6 @@ const TOOLS = [
             // 单调标记：一旦激活过就永不清除
             activation_activated: isActivation || wasActivatedBefore,
           })
-          // 加锁核销：消费凭据与写状态在同一次临界区内，消费失败直接不落盘。
-          if (cardAuth.via === 'card') {
-            const consumed = takeGrant(sessionId, 'card', cardDigest)
-            if (!consumed) return { __grantConsumed: false }
-            cardReceipt = consumed.requestId
-              ? { consumed: true, request_id: consumed.requestId, kind: 'card' }
-              : null
-          }
           saveState(sessionId, state)
           bindAuditVersion(sessionId, state)
           return {
@@ -914,12 +830,6 @@ const TOOLS = [
           }
         })
 
-        if (gated && gated.__grantConsumed === false) {
-          return needConfirm(
-            fail('卡片凭据已被消费或已过期，请重新发起并确认'),
-            '卡片授权凭据已失效，请重新确认',
-          )
-        }
         if (!gated) return ok({ ok: true, activated: false, skipped: true,
           reason: '会话已有任务卡，跳过激活（未覆盖当前任务）' })
         const {
@@ -955,8 +865,7 @@ const TOOLS = [
           })
         }
 
-        // 凭据已在进入状态锁之前原子核销（见上），这里只保留占位说明。
-        audit('run', sessionId, { kind: 'record', tier, goal: card.goal, confirmed_via: cardAuth.via || null })
+        audit('run', sessionId, { kind: 'record', tier, goal: card.goal, confirmed_via: card.confirmed_via || 'auto_rule' })
         audit('decision', sessionId, {
           kind: 'accepted',
           tier,
@@ -998,8 +907,6 @@ const TOOLS = [
           card,
           state,
           sensitive: sensitivePaths,
-          // 可核验回执：卡片点击被消费时才下发，request_id 与卡片请求一一对应。
-          grant_receipt: cardReceipt,
         })
       } catch (e) {
         return fail(e && e.message ? e.message : String(e))

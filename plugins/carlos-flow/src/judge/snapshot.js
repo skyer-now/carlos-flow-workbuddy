@@ -13,8 +13,8 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { judgeHome, safeId } from './home.js'
 import { pathKey } from './paths.js'
-import { isSecretBearingPath, hasSecretContent } from '../secret-paths.js'
-import { inspectReadTarget } from '../read-guard.js'
+import { isSecretForWrite } from '../secret-write.js'
+import { redactCredentials } from '../redact.js'
 
 export const LIMITS = Object.freeze({ maxFileBytes: 5 * 1024 * 1024, maxEntries: 200, maxTotalBytes: 100 * 1024 * 1024 })
 
@@ -71,24 +71,26 @@ export function preImage(sid, absPath, { turn = 0, env = process.env } = {}) {
     const dup = manifest.find((e) => e.turn === turn && pathKey(e.orig) === key)
     if (dup) return { kind: 'dup', entry: dup }
 
-    if (isSecretBearingPath(absPath)) return { skipped: 'secret_path' }
-
     fs.mkdirSync(snapDir(sid, env), { recursive: true })
     let st
-    try { st = fs.lstatSync(absPath) } catch { st = null }
+    try { st = fs.statSync(absPath) } catch { st = null }
     const ts = new Date().toISOString()
     if (!st) {
       const entry = { ts, turn, orig: absPath, backup: null, created: true, bytes: 0 }
       writeManifest(sid, prune(sid, [...manifest, entry], env), env)
       return { kind: 'new', entry }
     }
-    if (!st.isFile() || st.isSymbolicLink()) return { skipped: 'not_file' }
-    if (typeof st.nlink === 'number' && st.nlink > 1) return { skipped: 'hard_link' }
+    if (!st.isFile()) return { skipped: 'not_file' }
     if (st.size > LIMITS.maxFileBytes) return { skipped: 'too_big' }
+    // 写前快照同样受安全防线约束（2026-12-10 回归修复）：
+    //   · 凭据文件（.env / *.key / id_rsa …）绝不复制副本；
+    //   · 硬链接（nlink>1）指向别处，复制等于绕过权限边界；
+    //   · 正文含凭据时也不落盘，避免快照变成泄露源。
+    if (isSecretForWrite(absPath)) return { skipped: 'credential' }
+    if (typeof st.nlink === 'number' && st.nlink > 1) return { skipped: 'hardlink' }
 
     const buf = fs.readFileSync(absPath)
-    if (hasSecretContent(buf)) return { skipped: 'secret_content' }
-
+    if (redactCredentials(buf.toString('utf8')) !== buf.toString('utf8')) return { skipped: 'secret_content' }
     const sha = createHash('sha256').update(buf).digest('hex')
     const backup = path.join(snapDir(sid, env), Date.now() + '-' + sha.slice(0, 8) + '.bak')
     fs.writeFileSync(backup, buf)
@@ -106,54 +108,24 @@ export function findPreImage(sid, absPath, turn, env = process.env) {
   return readManifest(sid, env).find((e) => e.turn === turn && pathKey(e.orig) === key) || null
 }
 
-/**
- * 把「合法备份路径」限定在 judge 家目录的 snap 子树内。
- *
- * 背景：manifest 是落盘数据，可以被外部改写。旧实现只校验「存在 + 普通文件 + sha 匹配」，
- * 于是把 `entry.backup` 改成 `C:\\Users\\...\\secret.txt` 并附上真实 sha，就能借
- * `readPreImageText` 把任意文件读回（T24 之前用假 sha 测，恰好因为 sha 不匹配而“通过”）。
- * 这里用 realpath 做包含校验：链接/junction/`..` 逃逸都会在真实路径上暴露。
- */
-function withinJudgeSnapRoot(backupPath, env) {
-  const root = path.join(judgeHome(env), 'snap')
-  let rootReal
-  try {
-    rootReal = fs.realpathSync.native(root)
-  } catch {
-    return null // snap 根不存在 → 不可能有任何合法备份
-  }
-  let real
-  try {
-    real = fs.realpathSync.native(backupPath)
-  } catch {
-    return null
-  }
-  const rel = path.relative(rootReal, real)
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null
-  // 合法布局是 snap/<safeId(sid)>/<file>：至少两段，不把 snap 根下的散文件当快照。
-  const parts = rel.split(path.sep).filter(Boolean)
-  if (parts.length < 2) return null
-  return real
-}
-
-/** 读取快照文本（失败返回 null）。未提供有效 sha 摘要、路径越界或正文含密时一律 null。 */
+/** 读取快照文本（失败返回 null）。 */
 export function readPreImageText(entry, env = process.env) {
+  // 读回必须同时过三道关（2026-12-10 回归修复）：
+  //   1) 备份路径必须落在 judge/snap/<sid>/ 子树内（realpath 判定，链接逃逸同样拒绝）；
+  //   2) 内容 sha256 必须与清单记录一致（防止伪造/篡改备份）；
+  //   3) 任何异常一律返回 null，绝不回退成"直接读文件"。
   try {
-    if (!entry || !entry.backup) return null
-    const backupPath = path.resolve(entry.backup)
-    // 包含校验先于任何读取：必须在 judge 家目录的 snap 子树内（realpath 判定）
-    const real = withinJudgeSnapRoot(backupPath, env)
-    if (!real) return null
-    const st = fs.lstatSync(real)
-    if (!st.isFile() || st.isSymbolicLink() || (typeof st.nlink === 'number' && st.nlink > 1)) {
-      return null
-    }
-    const buf = fs.readFileSync(real)
-    if (entry.sha) {
-      const actualSha = createHash('sha256').update(buf).digest('hex')
-      if (actualSha !== entry.sha) return null
-    }
-    if (hasSecretContent(buf)) return null
+    if (!entry || typeof entry.backup !== 'string' || !entry.backup) return null
+    const snapRoot = path.resolve(judgeHome(env), 'snap')
+    const realBackup = fs.realpathSync(entry.backup)
+    const realRoot = fs.realpathSync(snapRoot)
+    const rel = path.relative(realRoot, realBackup)
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null
+    // 必须落在 snap/<sid>/ 里，不接受 snap 根下的散文件
+    if (!rel.includes(path.sep)) return null
+    const buf = fs.readFileSync(realBackup)
+    const sha = createHash('sha256').update(buf).digest('hex')
+    if (!entry.sha || sha !== entry.sha) return null
     return buf.toString('utf8')
   } catch {
     return null

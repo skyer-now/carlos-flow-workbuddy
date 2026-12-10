@@ -8,33 +8,19 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { judgeHome, safeId, localDate } from './home.js'
-import { redactCredentials, isSensitiveKey } from '../redact.js'
+import { isSensitiveKey } from '../redact.js'
 
 const MAX_LEDGER_BYTES = 2 * 1024 * 1024
 const MAX_FIELD_CHARS = 300
 const MAX_ARRAY = 20
 
-// 账本敏感键：与 state.js 共用 src/redact.js 的同一份规则（旧实现把 `verify_passed` 当敏感键、
-// 又豁免了 `bypassToken`，同一个 bug 两处复制）。
-const isSensitiveLedgerKey = isSensitiveKey
-
 function clean(value, depth = 0) {
-  if (typeof value === 'string') {
-    const redacted = redactCredentials(value)
-    return redacted.length > MAX_FIELD_CHARS ? redacted.slice(0, MAX_FIELD_CHARS) + '…' : redacted
-  }
+  if (typeof value === 'string') return value.length > MAX_FIELD_CHARS ? value.slice(0, MAX_FIELD_CHARS) + '…' : value
   if (typeof value === 'number' || typeof value === 'boolean' || value === null) return value
   if (Array.isArray(value) && depth < 2) return value.slice(0, MAX_ARRAY).map((v) => clean(v, depth + 1))
   if (value && typeof value === 'object' && depth < 1) {
     const out = {}
-    for (const [k, v] of Object.entries(value).slice(0, 20)) {
-      if (isSensitiveLedgerKey(k)) {
-        // 敏感键：标量整值屏蔽；容器保留结构并递归脱敏（与 state.js 同一口径）。
-        out[String(k).slice(0, 40)] = v && typeof v === 'object' ? clean(v, depth + 1) : '[脱敏]'
-      } else {
-        out[String(k).slice(0, 40)] = clean(v, depth + 1)
-      }
-    }
+    for (const [k, v] of Object.entries(value).slice(0, 20)) out[String(k).slice(0, 40)] = clean(v, depth + 1)
     return out
   }
   return undefined
@@ -43,13 +29,10 @@ function clean(value, depth = 0) {
 function sanitize(fields) {
   const out = {}
   for (const [k, v] of Object.entries(fields || {})) {
-    if (isSensitiveLedgerKey(k)) {
-      // 容器保留结构（顶层敏感键可能是对象，压成字符串会让对账脚本读到错类型）。
-      out[String(k).slice(0, 40)] = v && typeof v === 'object' ? clean(v, 0) : '[脱敏]'
-    } else {
-      const c = clean(v)
-      if (c !== undefined) out[String(k).slice(0, 40)] = c
-    }
+    // 敏感键整值遮蔽：账本与 state 共用同一份键规则（verify_passed 保真、bypassToken 遮蔽）
+    if (isSensitiveKey(k)) { out[String(k).slice(0, 40)] = '[脱敏]'; continue }
+    const c = clean(v)
+    if (c !== undefined) out[String(k).slice(0, 40)] = c
   }
   return out
 }

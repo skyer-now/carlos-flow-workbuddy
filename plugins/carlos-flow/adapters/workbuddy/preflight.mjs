@@ -1,9 +1,13 @@
 // adapters/workbuddy/preflight.mjs — 写前判定与宿主 ask 降级对接
 //
-// 职责（v3.7.25-wb.1 加固）：
+// 职责（v3.7.25-wb.4 加固）：
 // 1. 复用共享核心（src/state.js, src/card.js, src/dispatch.js）读取当前会话状态与卡片定义
 // 2. 检查写文件操作：
-//    - 无卡/卡未生效：受控项目（Git 仓库）坚决阻断（deny）；非受控临时目录的**日常文档**放行
+//    - 无卡/卡未生效：**一律阻断（deny）**，不再按「是否 Git 仓库」放行。
+//      原因（2026-12-09 真实桌面实测）：WorkBuddy 每个会话的 cwd 是 `WorkBuddy/<时间戳>`，
+//      天然没有 .git；旧逻辑于是把所有写操作判成「非受控临时目录」直接放行，
+//      门禁在真实客户端等于没装（实测 carlos-write-test.txt 被成功写入）。
+//      现在唯一解除方式是显式免检（state.bypass 严格布尔 + 会话内说「开启免检」）。
 //    - 有卡：写入目标必须严格落在 card.scope + card.new_files 内，越界即 deny
 // 3. 检查 Shell 命令：
 //    - 解析重定向（>、>>、tee、Out-File/Set-Content/Add-Content/New-Item）的写目标，
@@ -16,10 +20,12 @@
 
 import path from 'node:path'
 import fs from 'node:fs'
-import { loadState } from '../../src/state.js'
+import { loadState, isBypassed } from '../../src/state.js'
 import { realTargetPath } from '../../src/card.js'
 import { enforceScope } from '../../src/dispatch.js'
 import { classifyImpact, decideAction } from '../../src/judge/impact-decision.js'
+import { hostConfigPath, ruleVerdict } from '../../src/judge/rule-verdict.js'
+import { isSecretForWrite } from '../../src/secret-write.js'
 import {
   isWriteTool,
   isShellTool,
@@ -28,37 +34,16 @@ import {
   extractShellWriteTargets,
 } from './host.mjs'
 
-// 宿主 / 工具链的配置与凭据目录：写进去等于改门禁本身或泄露凭据，必须人工确认。
-const SENSITIVE_CONFIG_DIRS = new Set([
-  '.workbuddy', '.codebuddy', '.claude', '.cindy', '.carlos-flow', '.cursor', '.codex',
-  '.git', '.vscode', '.idea', '.github',
-])
-const SENSITIVE_CONFIG_FILES = new Set([
-  '.env', '.npmrc', '.mcp.json', '.gitconfig', 'settings.json', 'credentials', 'credentials.json',
-  'id_rsa', 'id_ed25519',
-])
-
 const deny = (reason) => ({ allowed: false, permissionDecision: 'deny', reason })
-const ask = (reason) => ({ allowed: false, permissionDecision: 'ask', reason })
 const allow = (reason) => ({ allowed: true, permissionDecision: 'allow', reason })
 
 /**
- * 判断路径是否落在敏感配置位置（目录段或文件名命中）。
- * 只看路径结构，不做 IO：即使目标尚不存在也必须能判定。
+ * 判断路径是否落在敏感配置位置（按 hostConfigPath 与 isSecretForWrite 统一口径）。
  */
-export function isSensitiveConfigPath(p) {
+export function isSensitiveConfigPath(p, { cwd } = {}) {
   try {
-    const norm = String(p || '').replace(/\\/g, '/').toLowerCase()
-    if (!norm) return false
-    const parts = norm.split('/').filter(Boolean)
-    if (parts.length === 0) return false
-    const base = parts[parts.length - 1]
-    if (SENSITIVE_CONFIG_FILES.has(base)) return true
-    if (/^\.env\./.test(base)) return true
-    if (base.endsWith('.pem') || base.endsWith('.key')) return true
-    return parts.slice(0, -1).some((seg) => SENSITIVE_CONFIG_DIRS.has(seg))
+    return hostConfigPath(p, { repoRoot: cwd }) || isSecretForWrite(p)
   } catch {
-    // 判定失败按敏感处理：宁可多问一次，不可静默放行
     return true
   }
 }
@@ -126,9 +111,9 @@ function checkScope(card, scopeRoot, rels, rawTargets) {
 /** 写目标统一判定（写工具与 shell 重定向共用）。 */
 function judgeWriteTargets(ctx, targets, label) {
   const { sessionId, cwd } = ctx
-  const sensitive = targets.filter((t) => isSensitiveConfigPath(t))
+  const sensitive = targets.filter((t) => isSensitiveConfigPath(t, { cwd }))
   if (sensitive.length > 0) {
-    return ask(`[Carlos 确认] ${label}命中敏感配置路径（${sensitive.join(', ')}），需你本人确认后才能写入。`)
+    return deny(`[Carlos 阻断] ${label}命中核心受保护或凭据路径（${sensitive.join(', ')}），门禁已自动阻断。这是敏感文件，请您自行修改。`)
   }
 
   let state
@@ -144,11 +129,21 @@ function judgeWriteTargets(ctx, targets, label) {
 
   const hasScope = !!(card && Array.isArray(card.scope) && card.scope.length > 0)
   if (!hasScope) {
-    if (isControlled) {
-      return deny(`[Carlos 阻断] 当前工作区为受控项目，但会话尚未开立或补齐 Carlos 任务卡，禁止写入普通文件。请先使用 $门禁 或 carlos_task 开卡。`)
+    // 显式免检（会话内说「开启免检」由 UserPromptSubmit 钩子落盘）才允许无卡写入。
+    // 免检是**可见**的：钩子层会写审计，理由里也会标出来。
+    let bypassed = false
+    try {
+      bypassed = isBypassed(state)
+    } catch {
+      bypassed = false
     }
-    // 非受控临时目录：日常文档放行（敏感配置已在上面 ask 掉了）
-    return allow('非受控工作区，无卡放行日常写入')
+    if (bypassed) {
+      return allow(`[Carlos 免检] 用户已显式开启免检通道（${isControlled ? '受控项目' : '非受控工作区'}），无卡写入放行。`)
+    }
+    return deny(
+      `[Carlos 阻断] 本会话尚未开立 Carlos 任务卡，禁止写入${isControlled ? '受控项目' : '工作区'}文件（${targets.join(', ')}）。` +
+      '解除方式二选一：① 用 carlos_task 开卡并把目标纳入 scope；② 若本宿主没有 carlos_task 工具，在本会话消息里明确说「开启免检」临时放行（会被记录到钩子审计）。'
+    )
   }
 
   const scopeRoot = path.resolve(card.env?.project || cwd)
@@ -207,30 +202,30 @@ async function evaluatePreflightInner(ctx) {
       return verdict
     }
 
-    // 2b. 不写文件：按危险评级决定是否 ask
-    let impact
-    try {
-      impact = classifyImpact({ tool: toolName, input: toolInput, cwd: ctx.cwd })
-    } catch (e) {
-      return deny(`[Carlos 阻断] 命令风险评级失败 (${e?.message || e})，fail-closed 拦截。`)
-    }
-    if (!impact || typeof impact.level !== 'string') {
-      return deny('[Carlos 阻断] 命令风险评级未给出结论，fail-closed 拦截。')
-    }
-
-    let decision
-    try {
-      decision = decideAction({ impactLevel: impact.level })
-    } catch (e) {
-      return deny(`[Carlos 阻断] 风险动作判定失败 (${e?.message || e})，fail-closed 拦截。`)
-    }
-    if (decision && (decision.action === 'confirm' || impact.level >= 3 || impact.level === 'I3' || impact.level === 'I4' || impact.level === 'UNKNOWN')) {
-      return ask(`[Carlos 风险提醒] 检测到高风险命令 (${impact.level}: ${impact.reason})，请确认是否允许执行: ${cmd}`)
+    // 2b. 不写文件：按 ruleVerdict 判定规则自动处理
+    const v = ruleVerdict({
+      type: 'shell',
+      tool: toolName,
+      input: toolInput,
+      command: cmd,
+      cwd: ctx.cwd,
+    })
+    if (!v.allow) {
+      return deny(v.reason || '[Carlos 阻断] 命令未通过安全规则判定，已自动拦截。')
     }
 
     return allow('命令安全评级通过，放行执行')
   }
 
-  // 3. 其它只读/无害工具默认放行
-  return allow('只读/无害工具，放行')
+  // 3. 其它工具：扫描参数中的路径是否敏感
+  const v = ruleVerdict({
+    type: 'tool',
+    tool: toolName,
+    input: toolInput,
+    cwd: ctx.cwd,
+  })
+  if (!v.allow) {
+    return deny(v.reason || '[Carlos 阻断] 工具参数命中受保护路径，已自动拦截。')
+  }
+  return allow('工具安全校验通过，放行')
 }

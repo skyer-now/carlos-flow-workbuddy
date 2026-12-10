@@ -14,7 +14,7 @@ const KIND_LABEL = {
 }
 
 /** 给一个拒绝结果附上确认请求（只在宿主托管时登记可点击的请求）。 */
-export function attachConfirmRequest(result, sessionId, kind, digest, summary, targets = null) {
+export function attachConfirmRequest(result, sessionId, kind, digest, summary) {
   const label = KIND_LABEL[kind] || kind
   if (!isHostManagedWorker()) {
     const note = `「${label}」需要用户本人确认。当前为直连模式，没有宿主可验证的确认入口；` +
@@ -24,18 +24,9 @@ export function attachConfirmRequest(result, sessionId, kind, digest, summary, t
   const req = requestGrant(sessionId, kind, digest, summary || label)
   const note = `「${label}」需要用户本人确认：已在本次工具结果下方显示确认卡片，请用户点击「允许本次」后，` +
     '再原样重试同一请求（仅放行这一次）。Agent 传入的 confirmed=true、userMessages 或绕过词不能代替用户确认。'
-  // 结构化清单仅用于展示；坏元素不得过滤成看似完整的授权范围。
-  const valid = (list) => Array.isArray(list) &&
-    Array.from(list).every((item) => typeof item === 'string' && item.trim().length > 0)
-  const complete = Boolean(targets) && targets.complete !== false &&
-    valid(targets.scope) && valid(targets.newFiles) && targets.scope.length + targets.newFiles.length > 0
-  const detail = targets && typeof targets === 'object'
-    ? { scope: targets.scope, newFiles: targets.newFiles, complete }
-    : null
   return appendText(result, note, {
     code: 'USER_CONFIRM_REQUIRED', mode: 'card', kind,
-    request: { requestId: req.requestId, kind, summary: req.summary, expires_at: req.expires_at,
-      ...(kind === 'card' || kind === 'append_scope' ? { targets: detail } : {}) },
+    request: { requestId: req.requestId, kind, summary: req.summary, expires_at: req.expires_at },
   })
 }
 
