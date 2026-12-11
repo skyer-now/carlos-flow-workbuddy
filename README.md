@@ -1,4 +1,4 @@
-# Carlos Flow · WorkBuddy 专用轻量门禁插件 (v3.7.25-wb.1)
+# Carlos Flow · WorkBuddy 专用轻量门禁插件 (v3.7.26-wb.2)
 
 本仓库是 **Carlos 工作流 (Carlos Flow)** 面向 **WorkBuddy 桌面端**用户的专属发布仓库，与公网通用版（npm `carlos-flow`）相互独立、互不影响。
 
@@ -86,7 +86,7 @@
 
 ## 📄 版本
 
-当前版本 **3.7.25-wb.1**，变更见 [CHANGELOG.md](./CHANGELOG.md)。
+当前版本 **3.7.26-wb.2**，变更见 [CHANGELOG.md](./CHANGELOG.md)。
 
 本专版与公网通用版独立维护，版本号带 `-wb.N` 通道后缀以作区分。
 

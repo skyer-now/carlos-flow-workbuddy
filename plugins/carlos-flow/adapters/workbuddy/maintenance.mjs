@@ -28,25 +28,45 @@ function dirMtimeMs(p) {
 }
 
 /**
- * 判断 run 目录类型：
- *   · terminal —— 有 state.json 且已终态（已裁定/已完成/卡已取消），可归档；
- *   · orphan   —— 没有 state.json（测试残留、失败半成品），没有可丢失的状态，可归档；
- *   · active   —— 有状态但未终态，绝不归档（可能正在跑）。
- * 读不到/解析失败一律当 active：宁可少归档，不可把活会话挪走。
+ * 判断 run 目录存活三态（带 30 分钟活动窗口防误杀）：
+ *   · live     —— 有 state.json 且最近活动（last_user_ts / last_verify.ts / 目录 mtime）在 30 分钟内，永不归档；
+ *   · terminal —— 有 state.json 且已终态（已裁定/已完成/卡已取消），超过保留期可归档；
+ *   · orphan   —— 没有 state.json（测试残留、失败半成品），没有可丢失的状态，超过保留期可归档；
+ *   · idle     —— 其余非终态未超期或无状态活动，只保留不移动。
+ * 读不到/解析失败一律当 live：宁可少归档，绝不把活会话挪走。
  */
-function runStateKind(dir) {
+export function classifyRun(dir, now = Date.now()) {
   const statePath = path.join(dir, 'state.json')
   if (!fs.existsSync(statePath)) return 'orphan'
   try {
     const st = JSON.parse(fs.readFileSync(statePath, 'utf8'))
-    if (!st || typeof st !== 'object') return 'active'
+    if (!st || typeof st !== 'object') return 'live'
+
+    // 活跃窗口：30 分钟内发生过用户消息或验证，属于活跃会话
+    const LIVE_WINDOW_MS = 30 * 60 * 1000
+    const lastUserTs = Number(st.last_user_ts) || 0
+    const lastVerifyTs = st.last_verify && st.last_verify.ts ? Date.parse(st.last_verify.ts) : 0
+    const mtime = dirMtimeMs(dir) || 0
+    const lastActivity = Math.max(lastUserTs, Number.isFinite(lastVerifyTs) ? lastVerifyTs : 0, mtime)
+
+    if (now - lastActivity < LIVE_WINDOW_MS && st.completed_ok !== true && st.verdict !== 'PASS') {
+      return 'live'
+    }
+
     if (st.completed_ok === true) return 'terminal'
     if (st.verdict === 'PASS' || st.verdict === 'DIRECTION' || st.verdict === 'LOCAL') return 'terminal'
     if (st.card && st.card.cancelled === true) return 'terminal'
-    return 'active'
+    return 'idle'
   } catch {
-    return 'active'
+    return 'live'
   }
+}
+
+/** 保持内部向后兼容（同 classifyRun）。 */
+function runStateKind(dir, now = Date.now()) {
+  const c = classifyRun(dir, now)
+  if (c === 'live' || c === 'idle') return 'active'
+  return c
 }
 
 /**

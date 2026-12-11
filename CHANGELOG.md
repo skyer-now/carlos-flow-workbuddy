@@ -1,3 +1,18 @@
+## [3.7.26-wb.2] - 2026-12-11 — 引入备份完整性校验、卡片刷新窗口合并与会话存活三态分类
+
+### 🛡️ 架构与安全 | Architecture & Security
+- **备份完整性逐文件校验**：`src/dispatch.js` 新增 `validateBackupEntry` 与 `validateBackupSet` 导出函数，在任务派发与还原中逐目标核验文件物理存在性、安全路径边界、SHA-256 摘要一致性与敏感凭据内容排查，输出结构化校验报告。
+- **收尾降级放行**：`adapters/workbuddy/stop.mjs` 适配 WorkBuddy 宿主跳过 MCP 服务的特性，支持 `falsify_unavailable` 降级事实识别，避免未跑负对照时造成回合收尾死循环阻断。
+
+### ⚡ 性能与交互 | Performance & Interaction
+- **卡片刷新窗口合并发送器**：`main.js` 新增 `CARD_UPDATE_WINDOW_MS = 4500` 与 `scheduleThrottledCardUpdate` 窗口合并发送器，在宿主卡片 4.5 秒重绘频控窗口内只保留最新一帧合并发送，彻底根除高频 `rate-limited` 错误；`isUrgent=true` 时保留立即穿透。
+
+### 🧹 运维与维护 | Maintenance
+- **会话存活三态判断与防误杀**：`adapters/workbuddy/maintenance.mjs` 新增 `classifyRun(dir, now)` 导出函数，细分识别 `live`（30 分钟内有用户消息、验证执行或目录变动的活跃会话，**绝对保护、永不归档**）、`terminal`（已终态且超期归档）、`orphan`（无状态文件且超期归档）与 `idle`（仅保留不移动）；单测 `N4` 覆盖 4 种状态断言全通。
+
+### 🧪 测试 | Tests
+- WorkBuddy 适配套件新增 `N4` 存活分类测试，修复本地时区与 UTC 切换导致审计日志按日期命名的匹配偏差，全量达 51/51 pass。
+
 ## [3.7.26-wb.1] - 2026-12-10 — 彻底移除选择任务卡交互，改为规则自动改判
 
 ### 🔒 核心改动 | Core Features

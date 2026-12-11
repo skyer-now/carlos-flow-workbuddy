@@ -12,7 +12,7 @@
       "name": "carlos-flow",
       "description": "Carlos 工作流 — WorkBuddy 专用轻量门禁插件。提供机械门禁、留痕开卡、写前受控范围守卫与危险命令确认。",
       "source": "./plugins/carlos-flow",
-      "version": "3.7.25-wb.1",
+      "version": "3.7.26-wb.2",
       "category": "workflow"
     }
   ]

@@ -457,6 +457,77 @@ export function backupManifestEntries(dir, opts = {}) {
     })
     .filter((e) => e !== null)
 }
+/**
+ * 校验单条备份记录的完整性与安全性（借 Cindy 完整性校验思路）：
+ *   - 路径存在性、安全路径限制；
+ *   - 备份内容 SHA-256 一致性；
+ *   - 敏感凭据内容排查。
+ */
+export function validateBackupEntry(dir, entry, opts = {}) {
+  if (!entry || typeof entry !== 'object') {
+    return { ok: false, reason: 'invalid_entry', orig: null }
+  }
+  const orig = typeof entry.orig === 'string' ? entry.orig : null
+  if (!orig) return { ok: false, reason: 'missing_orig', orig: null }
+
+  if (entry.excluded) {
+    return { ok: true, orig, excluded: String(entry.excluded) }
+  }
+
+  if (entry.created === true) {
+    return { ok: true, orig, created: true }
+  }
+
+  if (!entry.backup) {
+    return { ok: false, reason: 'missing_backup_target', orig }
+  }
+
+  let bp
+  try {
+    bp = backupPath(dir, entry.backup)
+  } catch (err) {
+    return { ok: false, reason: 'unsafe_backup_path', orig, error: err.message }
+  }
+
+  if (!fs.existsSync(bp)) {
+    return { ok: false, reason: 'backup_file_missing', orig, backup: entry.backup }
+  }
+
+  let bytes
+  try {
+    bytes = fs.readFileSync(bp)
+  } catch (err) {
+    return { ok: false, reason: 'read_error', orig, error: err.message }
+  }
+
+  const actualSha = backupHash(bytes)
+  if (entry.sha && actualSha !== entry.sha) {
+    return { ok: false, reason: 'hash_mismatch', orig, expected: entry.sha, actual: actualSha }
+  }
+
+  if (hasSecretContent(bytes)) {
+    return { ok: false, reason: 'secret_content_detected', orig }
+  }
+
+  return { ok: true, orig, sha: actualSha, bytes: bytes.length }
+}
+
+/**
+ * 校验全量备份集合的完整性（借 Cindy 完整性校验思路）：
+ * 逐目标核实是否存在、摘要是否匹配，返回完整性报告对象。
+ */
+export function validateBackupSet(dir, opts = {}) {
+  const entries = backupManifestEntries(dir, opts)
+  const results = []
+  let allOk = true
+  for (const e of entries) {
+    const res = validateBackupEntry(dir, e, opts)
+    if (!res.ok) allOk = false
+    results.push(res)
+  }
+  return { ok: allOk, total: results.length, entries: results }
+}
+
 export function snapshotIdentity(sid, baseline = []) {
   try {
     const dir = path.join(RUNS_DIR, sanitizeId(sid), 'backup')

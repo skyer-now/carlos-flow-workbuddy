@@ -109,5 +109,11 @@ export async function evaluateStop(ctx) {
     }
   }
 
+  // WorkBuddy 渠道适配：负对照 (falsify) 属于 MCP 工具，当前渠道不可达。
+  // 若 state 中记录了 last_falsify 且显式标记为 falsify_unavailable，视为已记录降级事实，放行收尾。
+  if (state.last_falsify && state.last_falsify.status === 'falsify_unavailable') {
+    return { allowed: true, reason: 'falsify_unavailable_recorded' }
+  }
+
   return { allowed: true }
 }
